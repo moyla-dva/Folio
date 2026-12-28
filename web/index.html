@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>声笺 · Folio</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="workspace" id="workspace">
+      <!-- Pane 1: Warm Linen Bookshelf -->
+      <aside class="rail" aria-label="合集书架">
+        <div class="rail-top">
+          <span class="rail-brand">声笺</span>
+          <span class="rail-ver">Folio</span>
+        </div>
+
+        <button class="cmd-trigger" id="btn-open-cmd" type="button" title="搜索全文、粘贴链接或执行命令 (⌘K)">
+          <span class="cmd-icon">⌕</span>
+          <span class="cmd-placeholder">搜索或粘贴链接…</span>
+          <kbd>⌘K</kbd>
+        </button>
+
+        <div class="rail-section">
+          <div class="rail-section-head">
+            <span>合集书架</span>
+            <button class="ghost-icon" id="btn-new-collection" type="button" title="新建合集">＋</button>
+          </div>
+          <div class="collection-list" id="collection-list"></div>
+        </div>
+
+        <div class="rail-footer">
+          <button class="activity-pill" id="btn-open-activity" type="button">
+            <span class="pulse-dot" id="activity-dot"></span>
+            <span class="activity-text" id="activity-text">引擎就绪</span>
+            <span class="activity-count" id="activity-count"></span>
+          </button>
+
+          <div class="rail-tools">
+            <button class="rail-tool-btn" id="btn-import-local" type="button" title="导入本地音视频">导入文件</button>
+            <button class="rail-tool-btn" id="btn-open-settings" type="button" title="连接与系统设置">设置</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Pane 2: Soft Vellum Episode Stream -->
+      <section class="stream" aria-label="合集条目">
+        <header class="stream-head">
+          <div class="stream-title-block">
+            <button class="stream-title-btn" id="btn-edit-collection" type="button" title="点击编辑合集名称与来源绑定">
+              <span id="stream-col-name">选择合集</span>
+            </button>
+            <div class="stream-sub" id="stream-col-meta">加载中…</div>
+          </div>
+          <div class="stream-actions">
+            <button class="ghost-icon" id="btn-sync-col" type="button" title="检查来源更新">↻</button>
+            <button class="ghost-icon" id="btn-export-col" type="button" title="无截断导出">↗</button>
+            <button class="ghost-icon" id="btn-open-col-dir" type="button" title="打开输出文稿目录">⌂</button>
+            <button class="ghost-icon" id="btn-toggle-select" type="button" title="批量选择模式">☑</button>
+          </div>
+        </header>
+
+        <div class="stream-controls">
+          <input class="stream-search" id="stream-search" type="search" placeholder="筛选当前合集…" />
+          <div class="filter-tabs" id="stream-filters">
+            <button class="filter-tab is-active" data-state="all" type="button">全部</button>
+            <button class="filter-tab" data-state="pending" type="button">未完成</button>
+            <button class="filter-tab" data-state="error" type="button">异常</button>
+          </div>
+        </div>
+
+        <div class="episode-list" id="episode-list" tabindex="0"></div>
+
+        <!-- Contextual Floating Batch Pill (only visible when selecting) -->
+        <div class="batch-float" id="batch-float" hidden>
+          <span class="batch-count" id="batch-count">已选 0</span>
+          <button class="pill-btn accent" id="btn-batch-run" type="button">执行</button>
+          <button class="pill-btn" id="btn-batch-move" type="button">移动</button>
+          <button class="pill-btn" id="btn-batch-force" type="button">重转</button>
+          <button class="pill-btn" id="btn-batch-prune" type="button">瘦身</button>
+          <button class="pill-btn ghost" id="btn-batch-clear" type="button">取消</button>
+        </div>
+      </section>
+
+      <!-- Pane 3: Archival Warm Paper Reading Canvas -->
+      <main class="canvas" aria-label="文稿阅读画布">
+        <header class="canvas-bar">
+          <div class="canvas-bar-left">
+            <button class="ghost-icon" id="btn-toggle-focus" type="button" title="切换专注阅读模式 (⌘\)">◧</button>
+            <span class="canvas-crumb" id="canvas-crumb">文稿画布</span>
+          </div>
+
+          <div class="canvas-bar-right" id="canvas-controls" hidden>
+            <div class="seg-control" id="format-switcher">
+              <button class="seg-btn is-active" data-fmt="md_clean" type="button">精读</button>
+              <button class="seg-btn" data-fmt="md_timestamped" type="button">带时间</button>
+              <button class="seg-btn" data-fmt="diff" id="btn-fmt-diff" type="button" hidden>对比</button>
+              <button class="seg-btn" data-fmt="txt_clean" type="button">纯文本</button>
+              <button class="seg-btn" data-fmt="srt" type="button">SRT</button>
+            </div>
+            <button class="subtle-btn" id="btn-toggle-version" type="button" hidden title="在精校版与原始转录之间切换">精校版</button>
+            <button class="subtle-btn accent-outline" id="btn-ai-polish" type="button" title="使用 LLM 无损精校同音错字与标点">AI 精校</button>
+            <button class="copy-btn" id="btn-copy-article" type="button">
+              <span class="copy-label">复制全文</span>
+            </button>
+            <button class="subtle-btn" id="btn-open-md" type="button" title="用默认应用打开 Markdown 文件">打开</button>
+            <a class="subtle-btn" id="link-source-url" href="#" target="_blank" rel="noopener" hidden>源页 ↗</a>
+          </div>
+        </header>
+
+        <div class="canvas-scroll" id="canvas-scroll">
+          <article class="article" id="article-view">
+            <div class="canvas-empty">
+              <div class="empty-glyph">¶</div>
+              <h2>选择一篇文稿开始阅读</h2>
+              <p>按 <kbd>⌘K</kbd> 随时检索全部文稿或粘贴新链接，或直接将本地音视频拖进窗口。</p>
+            </div>
+          </article>
+        </div>
+
+        <!-- Floating Warm-Paper Audio Mini-Player (appears on timestamp click) -->
+        <div class="audio-dock" id="audio-dock" hidden>
+          <audio id="audio-el" preload="metadata"></audio>
+          <button class="audio-play-btn" id="btn-audio-toggle" type="button" title="播放 / 暂停">▶</button>
+          <button class="ghost-icon" id="btn-audio-back" type="button" title="回退 5 秒">↺5</button>
+          <input class="audio-range" id="audio-range" type="range" min="0" max="100" value="0" step="0.1" />
+          <span class="audio-time" id="audio-time">00:00 / 00:00</span>
+          <button class="ghost-icon" id="btn-audio-fwd" type="button" title="快进 5 秒">5↻</button>
+          <button class="audio-speed-btn" id="btn-audio-speed" type="button" title="切换倍速">1.0x</button>
+          <button class="ghost-icon" id="btn-audio-close" type="button" title="关闭播放器">✕</button>
+        </div>
+      </main>
+    </div>
+
+    <!-- Global Full-Window Drag & Drop Overlay -->
+    <div class="drop-overlay" id="drop-overlay" hidden>
+      <div class="drop-card">
+        <div class="drop-glyph">↓</div>
+        <h2 id="drop-target-title">松手导入到本地资料库</h2>
+        <p>支持 .m4a / .mp3 / .wav / .mp4 / .mov，视频将自动提取音频并进入转录队列</p>
+      </div>
+    </div>
+    <input type="file" id="hidden-file-input" accept=".m4a,.mp3,.wav,.flac,.aac,.ogg,.opus,.mp4,.mov,.mkv,.webm" multiple hidden />
+
+    <!-- Global ⌘K Command, Full-Text Search & URL Capture Palette -->
+    <div class="sheet-backdrop" id="cmd-backdrop" hidden></div>
+    <section class="cmd-palette" id="cmd-palette" role="dialog" aria-label="快速命令与搜索" hidden>
+      <div class="cmd-input-row">
+        <span class="cmd-input-icon" id="cmd-mode-icon">⌕</span>
+        <input id="cmd-input" type="text" autocomplete="off" spellcheck="false" placeholder="搜索 93 万字全文、粘贴 B 站/YouTube 链接，或选择命令…" />
+        <kbd>ESC</kbd>
+      </div>
+
+      <!-- Inline Bilibili Uploader Group Explorer (auto-appears for UID / space URL) -->
+      <div class="cmd-uploader" id="cmd-uploader" hidden>
+        <div class="cmd-capture-head">
+          <span class="tag accent" id="cmd-up-title">读取 UP 主官方分组…</span>
+          <span class="cmd-capture-hint" id="cmd-up-sub">勾选想导入或补齐的收藏夹 / 合集</span>
+        </div>
+        <div class="up-group-list" id="cmd-up-groups"></div>
+        <div class="cmd-capture-foot">
+          <label class="check-row">
+            <input id="cmd-up-autorun" type="checkbox" />
+            <span>导入后立即自动下载并转录（不勾则先看清单）</span>
+          </label>
+          <button class="primary-btn" id="btn-cmd-up-import" type="button">导入选中分组</button>
+        </div>
+      </div>
+
+      <!-- Inline URL Capture Mode (auto-appears when user pastes a link) -->
+      <div class="cmd-capture" id="cmd-capture" hidden>
+        <div class="cmd-capture-head">
+          <span class="tag accent">检测到媒体来源</span>
+          <span class="cmd-capture-hint">按 Enter 立即采集</span>
+        </div>
+        <div class="cmd-capture-grid">
+          <label class="field">
+            <span>归档合集</span>
+            <select id="cmd-capture-col"></select>
+          </label>
+          <label class="field">
+            <span>或新建合集名</span>
+            <input id="cmd-capture-new-col" type="text" placeholder="留空按来源标题" />
+          </label>
+          <label class="field">
+            <span>转录引擎</span>
+            <select id="cmd-capture-engine">
+              <option value="tingwu">通义听悟</option>
+              <option value="local_whisper">本地 Whisper</option>
+            </select>
+          </label>
+        </div>
+        <div class="cmd-capture-foot">
+          <label class="check-row">
+            <input id="cmd-capture-autorun" type="checkbox" checked />
+            <span>解析后自动执行「下载 → 转录 → 生成干净 MD」</span>
+          </label>
+          <button class="primary-btn" id="btn-cmd-capture-go" type="button">开始采集</button>
+        </div>
+      </div>
+
+      <div class="cmd-results" id="cmd-results"></div>
+    </section>
+
+    <!-- Activity & Logs Sheet -->
+    <div class="sheet-backdrop" id="activity-backdrop" hidden></div>
+    <section class="modal-sheet wide" id="activity-sheet" role="dialog" aria-label="后台任务与日志" hidden>
+      <header class="sheet-head">
+        <div style="min-width:0">
+          <h2>后台任务</h2>
+          <p class="sheet-sub" id="activity-summary-sub">SQLite 持久化队列，支持自动重试与随时中止</p>
+        </div>
+        <div class="sheet-actions">
+          <button class="primary-btn" id="btn-retry-all-failed" type="button" hidden>重试失败项</button>
+          <button class="subtle-btn" id="btn-clear-jobs" type="button">清理已结束</button>
+          <button class="ghost-icon" data-close-sheet="activity" type="button" title="关闭">✕</button>
+        </div>
+      </header>
+      <div class="activity-toolbar" id="activity-filters">
+        <button class="filter-tab is-active" data-job-filter="all" type="button">全部 <span class="tab-cnt" id="cnt-job-all">0</span></button>
+        <button class="filter-tab" data-job-filter="active" type="button">进行中 <span class="tab-cnt" id="cnt-job-active">0</span></button>
+        <button class="filter-tab" data-job-filter="failed" type="button">待重试 <span class="tab-cnt" id="cnt-job-failed">0</span></button>
+        <button class="filter-tab" data-job-filter="completed" type="button">已完成 <span class="tab-cnt" id="cnt-job-done">0</span></button>
+      </div>
+      <div class="activity-grid">
+        <div class="job-list" id="job-list"></div>
+        <div class="log-box" id="job-detail-pane">
+          <div class="job-detail-empty muted">选择左侧任务查看执行阶段与日志</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Settings & Connections Sheet -->
+    <div class="sheet-backdrop" id="settings-backdrop" hidden></div>
+    <section class="modal-sheet" id="settings-sheet" role="dialog" aria-label="系统与连接设置" hidden>
+      <header class="sheet-head">
+        <div>
+          <h2>系统与连接</h2>
+          <p class="sheet-sub">凭据优先存 macOS Keychain，本地目录物理隔离</p>
+        </div>
+        <button class="ghost-icon" data-close-sheet="settings" type="button">✕</button>
+      </header>
+      <div class="sheet-body">
+        <div class="setting-block">
+          <div class="setting-head">
+            <h3>通义听悟连接（纯 Python 直连）</h3>
+            <span class="tag" id="set-tingwu-tag">检测中</span>
+          </div>
+          <p class="sheet-sub" id="set-tingwu-desc">—</p>
+          <div class="btn-group">
+            <button class="primary-btn" id="btn-tingwu-open" type="button">1. 打开登录页</button>
+            <button class="subtle-btn" id="btn-tingwu-export" type="button">2. 读取登录态</button>
+            <button class="subtle-btn" id="btn-tingwu-check" type="button">校验</button>
+            <button class="subtle-btn" id="btn-tingwu-v1" type="button">复用原 B-TQ 授权</button>
+            <button class="subtle-btn danger" id="btn-tingwu-clear" type="button">断开</button>
+          </div>
+        </div>
+
+        <div class="setting-block">
+          <div class="setting-head">
+            <h3>AI 无损精校模型（OpenAI 兼容接口）</h3>
+            <span class="tag" id="set-llm-tag">未配置</span>
+          </div>
+          <p class="sheet-sub" id="set-llm-desc">支持 DeepSeek / Gemini / 通义千问等任意兼容接口，API Key 加密存入 macOS Keychain。</p>
+          <div class="preset-row" id="llm-presets">
+            <button class="preset-pill" data-preset="deepseek" type="button">DeepSeek</button>
+            <button class="preset-pill" data-preset="gemini" type="button">Gemini Flash</button>
+            <button class="preset-pill" data-preset="qwen" type="button">通义千问 Qwen</button>
+          </div>
+          <form id="llm-form" class="form-stack">
+            <div class="form-row-2">
+              <label class="field">
+                <span>API Base URL</span>
+                <input id="cfg-llm-url" type="text" placeholder="https://api.deepseek.com/v1" />
+              </label>
+              <label class="field">
+                <span>模型名称</span>
+                <input id="cfg-llm-model" type="text" placeholder="deepseek-chat" />
+              </label>
+            </div>
+            <label class="field">
+              <span>API Key（留空表示保留当前已保存的 Key）</span>
+              <input id="cfg-llm-key" type="password" autocomplete="off" placeholder="sk-..." />
+            </label>
+            <div class="btn-group">
+              <button class="primary-btn" type="submit">保存模型配置</button>
+              <button class="subtle-btn" id="btn-llm-test" type="button">测试连接</button>
+              <button class="subtle-btn danger" id="btn-llm-clear" type="button">清除 Key</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="setting-block">
+          <div class="setting-head">
+            <h3>存储目录与缓存策略</h3>
+            <span class="muted" id="set-env-python"></span>
+          </div>
+          <form id="settings-form" class="form-stack">
+            <label class="field">
+              <span>干净文稿输出目录（可指向 Obsidian / iCloud）</span>
+              <input id="cfg-output-dir" type="text" />
+            </label>
+            <div class="form-row-2">
+              <label class="field">
+                <span>原始音频缓存策略</span>
+                <select id="cfg-retention">
+                  <option value="keep_all">永久保留音频缓存</option>
+                  <option value="prune_after_transcript">转录通过后自动清理缓存</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>默认转录引擎</span>
+                <select id="cfg-engine">
+                  <option value="tingwu">通义听悟</option>
+                  <option value="local_whisper">本地 Whisper（离线）</option>
+                </select>
+              </label>
+            </div>
+            <div class="btn-group">
+              <button class="primary-btn" type="submit">保存设置</button>
+              <button class="subtle-btn" id="btn-open-output" type="button">打开输出目录</button>
+              <button class="subtle-btn" id="btn-open-runtime" type="button">打开运行目录</button>
+              <button class="subtle-btn" id="btn-import-v1" type="button">只读导入原 B-TQ</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="setting-block">
+          <div class="setting-head">
+            <h3>B 站连接（解析 UP 空间投稿 / 私密收藏夹）</h3>
+            <span class="tag" id="set-bili-tag">未连接</span>
+          </div>
+          <p class="sheet-sub" id="set-bili-desc">无需装插件：打开登录页扫码登录 B 站后，点「读取登录态」即可自动保存至 Keychain。</p>
+          <div class="btn-group">
+            <button class="primary-btn" id="btn-bili-open" type="button">1. 打开 B 站登录页</button>
+            <button class="subtle-btn" id="btn-bili-export" type="button">2. 读取登录态</button>
+            <button class="subtle-btn" id="btn-bili-check" type="button">校验</button>
+            <button class="subtle-btn danger" id="btn-bili-clear" type="button">断开</button>
+          </div>
+          <details style="margin-top:6px">
+            <summary class="muted" style="cursor:pointer">高级：手动粘贴 Netscape cookies.txt</summary>
+            <div class="form-stack" style="margin-top:8px">
+              <textarea id="bili-cookie-input" rows="2" placeholder="粘贴 Netscape cookies.txt 内容"></textarea>
+              <div class="btn-group">
+                <button class="subtle-btn" id="btn-bili-save" type="button">手动保存 Cookie</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="setting-block">
+          <div class="setting-head">
+            <h3>本机依赖自检</h3>
+          </div>
+          <div class="env-grid" id="set-env-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collection Edit/Create Sheet -->
+    <div class="sheet-backdrop" id="col-backdrop" hidden></div>
+    <section class="modal-sheet compact" id="col-sheet" role="dialog" aria-label="合集设置" hidden>
+      <header class="sheet-head">
+        <h2 id="col-sheet-title">合集设置</h2>
+        <button class="ghost-icon" data-close-sheet="col" type="button">✕</button>
+      </header>
+      <form id="col-form" class="sheet-body form-stack">
+        <label class="field">
+          <span>合集名称</span>
+          <input id="col-name-input" type="text" required />
+        </label>
+        <label class="field">
+          <span>绑定来源 URL（配置后可一键检查更新）</span>
+          <input id="col-url-input" type="text" placeholder="https://space.bilibili.com/.../favlist?fid=..." />
+        </label>
+        <label class="field">
+          <span>来源类型</span>
+          <select id="col-type-input">
+            <option value="manual">手动合集</option>
+            <option value="favorite">B 站收藏夹</option>
+            <option value="uploader">B 站 UP 投稿</option>
+            <option value="collection">B 站合集</option>
+            <option value="youtube_playlist">YouTube 列表</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>说话人区分模式（通义听悟）</span>
+          <select id="col-speaker-mode-input">
+            <option value="single">单人演讲（默认，避免一人被误拆）</option>
+            <option value="dual">双人对话（2 人对谈 / 联名课程）</option>
+            <option value="auto">多人讨论（自动区分说话人 + 智能降噪）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>专有名词提示（选填，供 AI 精校参考，逗号分隔）</span>
+          <input id="col-glossary-input" type="text" placeholder="如：奇衡DK, 利维摩尔, 威廉时钟, 三重滤网" />
+        </label>
+        <div class="btn-group end">
+          <button class="subtle-btn danger" id="btn-col-delete" type="button" style="margin-right:auto" hidden>删除合集</button>
+          <button class="subtle-btn" data-close-sheet="col" type="button">取消</button>
+          <button class="primary-btn" type="submit">保存</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Export Sheet -->
+    <div class="sheet-backdrop" id="export-backdrop" hidden></div>
+    <section class="modal-sheet compact" id="export-sheet" role="dialog" aria-label="无截断导出" hidden>
+      <header class="sheet-head">
+        <h2>无截断导出文稿</h2>
+        <button class="ghost-icon" data-close-sheet="export" type="button">✕</button>
+      </header>
+      <form id="export-form" class="sheet-body form-stack">
+        <label class="field">
+          <span>导出格式</span>
+          <select id="export-mode">
+            <option value="folder_md">独立 Markdown 文件夹（每课一篇 .md）</option>
+            <option value="folder_txt">独立纯文本文件夹（每课一篇 .txt）</option>
+            <option value="single_md">合并为单个完整 Markdown（无截断）</option>
+            <option value="folder_srt">字幕文件夹（.srt）</option>
+          </select>
+        </label>
+        <label class="check-row"><input id="export-frontmatter" type="checkbox" checked /><span>包含 YAML 元信息头</span></label>
+        <label class="check-row"><input id="export-timestamps" type="checkbox" /><span>保留时间戳</span></label>
+        <label class="check-row"><input id="export-speakers" type="checkbox" checked /><span>多发言人时标注发言人</span></label>
+        <label class="check-row"><input id="export-merge" type="checkbox" checked /><span>合并同发言人短段落（AI 友好）</span></label>
+        <div class="btn-group end">
+          <button class="subtle-btn" data-close-sheet="export" type="button">取消</button>
+          <button class="primary-btn" type="submit">立即导出</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Item Edit / Move Sheets & Context Menu -->
+    <div class="sheet-backdrop" id="item-backdrop" hidden></div>
+    <section class="modal-sheet compact" id="item-sheet" role="dialog" aria-label="重命名条目" hidden>
+      <header class="sheet-head">
+        <h2>编辑条目</h2>
+        <button class="ghost-icon" data-close-sheet="item" type="button">✕</button>
+      </header>
+      <form id="item-form" class="sheet-body form-stack">
+        <label class="field">
+          <span>条目标题</span>
+          <input id="item-title-input" type="text" required />
+        </label>
+        <label class="field">
+          <span>课程序号（可选，用于排序）</span>
+          <input id="item-order-input" type="number" min="1" placeholder="留空自动识别" />
+        </label>
+        <div class="btn-group end">
+          <button class="subtle-btn" data-close-sheet="item" type="button">取消</button>
+          <button class="primary-btn" type="submit">保存</button>
+        </div>
+      </form>
+    </section>
+
+    <div class="sheet-backdrop" id="move-backdrop" hidden></div>
+    <section class="modal-sheet compact" id="move-sheet" role="dialog" aria-label="移动条目到合集" hidden>
+      <header class="sheet-head">
+        <h2 id="move-sheet-title">移动到其他合集</h2>
+        <button class="ghost-icon" data-close-sheet="move" type="button">✕</button>
+      </header>
+      <form id="move-form" class="sheet-body form-stack">
+        <label class="field">
+          <span>目标合集</span>
+          <select id="move-target-select"></select>
+        </label>
+        <div class="btn-group end">
+          <button class="subtle-btn" data-close-sheet="move" type="button">取消</button>
+          <button class="primary-btn" type="submit">确认移动</button>
+        </div>
+      </form>
+    </section>
+
+    <div class="ctx-menu" id="ctx-menu" role="menu" hidden></div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/js/main.js"></script>
+  </body>
+</html>

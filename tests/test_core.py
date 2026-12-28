@@ -1,0 +1,414 @@
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from btq_v2.adapters.base import extract_episode_order
+from btq_v2.app import create_app
+from btq_v2.config import Settings
+from btq_v2.models import ExportRequest, StructuredTranscript, TranscriptSegment
+from btq_v2.renderer import parse_tingwu_docx_to_ir, render_markdown, render_srt, render_txt, save_ir
+
+
+def make_test_settings(tmp_path: Path) -> Settings:
+    root = Path(__file__).resolve().parents[1]
+    runtime = tmp_path / "runtime"
+    output = tmp_path / "output"
+    s = Settings(
+        root_dir=root,
+        web_dir=root / "web",
+        runtime_dir=runtime,
+        output_dir=output,
+        db_path=runtime / "btq.db",
+        audio_cache_dir=runtime / "audio_cache",
+        transcripts_ir_dir=runtime / "transcripts_ir",
+        tmp_dir=runtime / "tmp",
+        chrome_profile_dir=runtime / "chrome-profile",
+        log_path=runtime / "server.log",
+        legacy_v1_dir=tmp_path / "legacy_v1",
+        port=8799,
+    )
+    s.ensure_dirs()
+    return s
+
+
+def create_sample_tingwu_docx(path: Path) -> None:
+    doc_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+  <w:p><w:r><w:t>第一课 测试课程-BV1abc_原文</w:t></w:r></w:p>
+  <w:p><w:r><w:t>2026年05月22日 20:04</w:t></w:r></w:p>
+  <w:p><w:r><w:t>发言人   00:03</w:t></w:r></w:p>
+  <w:p><w:r><w:t>这是第一段测试内容，讨论仓位管理与风险控制。</w:t></w:r></w:p>
+  <w:p><w:r><w:t>发言人   00:45</w:t></w:r></w:p>
+  <w:p><w:r><w:t>这是第二段测试内容，强调严格止损纪律。</w:t></w:r></w:p>
+</w:body></w:document>"""
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("word/document.xml", doc_xml)
+
+
+def test_episode_order_extraction() -> None:
+    assert extract_episode_order("第一课 哥谭市小丑的岳父") == 1
+    assert extract_episode_order("二十七课（终章）一句话总结") == 27
+    assert extract_episode_order("第四集 技术分析之市场高低点判断") == 4
+    assert extract_episode_order("她比星巴克早了70多年【千刀千法（7）】") == 7
+    assert extract_episode_order("Python 课程 P03 - yt-dlp") == 3
+    assert extract_episode_order("05 复盘记录") == 5
+
+
+def test_docx_parser_and_lossless_renderers(tmp_path: Path) -> None:
+    docx_path = tmp_path / "sample.docx"
+    create_sample_tingwu_docx(docx_path)
+    ir = parse_tingwu_docx_to_ir(docx_path, title="第一课 测试课程", uploader="测试UP", published_at="2026-05-22")
+    assert len(ir.segments) == 2
+    assert ir.segments[0].start == "00:03"
+    assert ir.segments[0].speaker == "发言人"
+
+    md_clean = render_markdown(ir, collection_name="测试合集", external_id="BV1abc")
+    assert "title: \"第一课 测试课程\"" in md_clean
+    assert "仓位管理与风险控制" in md_clean
+    assert "00:03" not in md_clean  # clean AI-ready mode omits timestamps
+
+    md_ts = render_markdown(ir, include_timestamps=True)
+    assert "`00:03`" in md_ts
+
+    txt = render_txt(ir)
+    assert "严格止损纪律" in txt
+
+    srt = render_srt(ir)
+    assert "00:00:03,000 --> 00:00:45,000" in srt
+
+
+def test_security_isolation_and_fts_search(tmp_path: Path) -> None:
+    cfg = make_test_settings(tmp_path)
+    # Create a secret file inside runtime to verify static HTTP cannot access it
+    secret_file = cfg.runtime_dir / "secrets" / "tingwu_auth.secret"
+    secret_file.parent.mkdir(parents=True, exist_ok=True)
+    secret_file.write_text('{"secret":"do-not-leak"}', encoding="utf-8")
+
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # 1. Static isolation: runtime/ and python source must NOT be exposed
+    assert client.get("/runtime/secrets/tingwu_auth.secret").status_code == 404
+    assert client.get("/btq_v2/app.py").status_code == 404
+    assert client.get("/").status_code == 200
+    assert client.get("/styles.css").status_code == 200
+
+    # 2. Cross-site blocking
+    r_bad_origin = client.post("/api/collections", json={"name": "hack"}, headers={"Origin": "https://evil.example"})
+    assert r_bad_origin.status_code == 403
+    r_cross_site = client.get("/api/status", headers={"Sec-Fetch-Site": "cross-site"})
+    assert r_cross_site.status_code == 403
+
+    # 3. Collection + Transcript IR + FTS5 Search + Uncapped Export (> 24,000 chars!)
+    col = client.post("/api/collections", json={"name": "量化课程"}).json()["collection"]
+    long_text = "仓位管理核心原则与凯利公式实战推演。" * 2000  # ~36,000 chars > old 24k limit
+    ir = StructuredTranscript(
+        title="第一课 仓位管理",
+        uploader="测试UP",
+        segments=[TranscriptSegment(start="00:10", speaker="发言人", text=long_text)],
+    )
+    ir_path = cfg.transcripts_ir_dir / "item-1.json"
+    save_ir(ir, ir_path)
+
+    db = app.state.db
+    item, _ = db.upsert_item(
+        col["id"],
+        "BV1testlong",
+        {
+            "title": "第一课 仓位管理",
+            "state": "done",
+            "ir_path": str(ir_path),
+            "char_count": len(long_text),
+        },
+    )
+    db.index_transcript_fts(item["id"], "量化课程", "第一课 仓位管理", "测试UP", long_text)
+
+    # FTS5 full-text search
+    search_resp = client.get("/api/search", params={"q": "凯利公式"}).json()
+    assert len(search_resp["results"]) == 1
+    assert search_resp["results"][0]["item_id"] == item["id"]
+
+    # Uncapped export > 35,000 chars
+    exp = client.post("/api/export", json={"collection_id": col["id"], "mode": "single_md"}).json()
+    assert exp["total_chars"] > 35000
+    assert Path(exp["path"]).is_file()
+    assert "已截断" not in Path(exp["path"]).read_text(encoding="utf-8")
+
+
+def test_item_rename_move_and_safe_delete(tmp_path: Path) -> None:
+    cfg = make_test_settings(tmp_path)
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    col_a = client.post("/api/collections", json={"name": "合集A"}).json()["collection"]
+    col_b = client.post("/api/collections", json={"name": "合集B"}).json()["collection"]
+
+    ir = StructuredTranscript(
+        title="旧标题",
+        uploader="UP主",
+        segments=[TranscriptSegment(start="00:05", speaker="发言人", text="测试检索正文内容")],
+    )
+    ir_path = cfg.transcripts_ir_dir / "item-move.json"
+    save_ir(ir, ir_path)
+
+    db = app.state.db
+    item, _ = db.upsert_item(
+        col_a["id"],
+        "BV1move001",
+        {"title": "旧标题", "state": "done", "ir_path": str(ir_path), "char_count": 8},
+    )
+
+    # 1. Rename item -> updates IR, output MD, and FTS5
+    r_upd = client.patch(f"/api/items/{item['id']}", json={"title": "第一课 新标题", "episode_order": 1})
+    assert r_upd.status_code == 200
+    updated = r_upd.json()["item"]
+    assert updated["title"] == "第一课 新标题"
+    old_md = Path(updated["output_md_path"])
+    assert old_md.is_file()
+    assert "合集A" in str(old_md)
+
+    # 2. Move item to col_b -> moves MD file and updates FTS5 collection_name
+    r_move = client.post("/api/items/move", json={"item_ids": [item["id"]], "target_collection_id": col_b["id"]})
+    assert r_move.status_code == 200 and r_move.json()["moved"] == 1
+    moved_item = db.get_item(item["id"])
+    assert moved_item is not None
+    new_md = Path(moved_item["output_md_path"])
+    assert new_md.is_file()
+    assert "合集B" in str(new_md)
+    assert not old_md.exists()
+
+    hits = client.get("/api/search", params={"q": "检索正文"}).json()["results"]
+    assert len(hits) == 1 and hits[0]["collection_name"] == "合集B"
+
+    # 3. Delete item -> removes V2 MD & IR cleanly
+    r_del = client.delete(f"/api/items/{item['id']}")
+    assert r_del.status_code == 200
+    assert not new_md.exists()
+    assert not ir_path.exists()
+
+
+def test_polisher_guardrail_diff_inline_edit_and_audio_stream(tmp_path: Path) -> None:
+    from btq_v2.polisher import LlmPolisher, compute_segment_diffs
+
+    # 1. Polisher anti-truncation guardrail
+    seg0 = TranscriptSegment(start="00:03", speaker="发言人", text="欢迎来到铅刀铅法课程，今天齐恒DK给大家复盘仓位管理与止损纪律，这是一段超过四十个字的完整测试语音段落。")
+    ok_good, _ = LlmPolisher.validate_chunk_result([(0, seg0)], {0: "欢迎来到千刀千法课程，今天奇衡DK给大家复盘仓位管理与止损纪律，这是一段超过四十个字的完整测试语音段落。"})
+    assert ok_good
+
+    ok_shrunk, reason = LlmPolisher.validate_chunk_result([(0, seg0)], {0: "复盘仓位管理。"})
+    assert not ok_shrunk and "缩水" in reason
+
+    # 2. Inline segment edit -> creates polished IR (raw untouched), computes diff, reverts cleanly, streams audio
+    cfg = make_test_settings(tmp_path)
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    col = client.post("/api/collections", json={"name": "千刀千法", "glossary_hints": "奇衡DK, 千刀千法"}).json()["collection"]
+    assert col["glossary_hints"] == "奇衡DK, 千刀千法"
+
+    audio_file = cfg.audio_cache_dir / "sample.m4a"
+    audio_file.write_bytes(b"FAKE-M4A-AUDIO-STREAM-BYTES" * 100)
+
+    raw_ir = StructuredTranscript(
+        title="第六课",
+        uploader="奇衡DK-CAPITAL",
+        segments=[
+            TranscriptSegment(start="00:03", speaker="发言人", text="我们来继续铅刀铅法第六课。"),
+            TranscriptSegment(start="00:59", speaker="发言人", text="止损纪律非常重要。"),
+        ],
+    )
+    raw_path = cfg.transcripts_ir_dir / "item-edit.json"
+    save_ir(raw_ir, raw_path)
+
+    db = app.state.db
+    item, _ = db.upsert_item(
+        col["id"],
+        "BV1edit001",
+        {
+            "title": "第六课",
+            "state": "done",
+            "ir_path": str(raw_path),
+            "audio_path": str(audio_file),
+            "char_count": 22,
+        },
+    )
+
+    # Inline edit segment 0
+    r_seg = client.patch(f"/api/items/{item['id']}/segments/0", json={"text": "我们来继续千刀千法第六课。"})
+    assert r_seg.status_code == 200
+
+    # Transcript diff view shows exact del/ins on segment 0, and raw version is untouched!
+    tr_diff = client.get(f"/api/items/{item['id']}/transcript", params={"format": "diff"}).json()
+    assert tr_diff["has_polished"] is True
+    assert tr_diff["changed_segments"] == 1
+    assert tr_diff["audio_available"] is True
+    ops = tr_diff["diffs"][0]["ops"]
+    assert any(o["op"] == "del" and "铅" in o["text"] for o in ops)
+    assert any(o["op"] == "ins" and "千" in o["text"] for o in ops)
+
+    tr_raw = client.get(f"/api/items/{item['id']}/transcript", params={"version": "raw"}).json()
+    assert tr_raw["active_version"] == "raw"
+    assert "铅刀铅法" in tr_raw["segments"][0]["text"]
+
+    # Search index updated to corrected term!
+    hits = client.get("/api/search", params={"q": "千刀千法第六课"}).json()["results"]
+    assert len(hits) == 1
+
+    # Audio Range streaming (206 Partial Content for timestamp seeking)
+    r_audio = client.get(f"/api/items/{item['id']}/audio", headers={"Range": "bytes=0-15"})
+    assert r_audio.status_code == 206
+    assert r_audio.content == b"FAKE-M4A-AUDIO-S"
+
+    # Revert polish back to raw
+    r_rev = client.delete(f"/api/items/{item['id']}/polish")
+    assert r_rev.status_code == 200
+    tr_after = client.get(f"/api/items/{item['id']}/transcript").json()
+    assert tr_after["has_polished"] is False
+    assert "铅刀铅法" in tr_after["segments"][0]["text"]
+
+
+def test_ghost_speaker_denoise_preserves_real_dual_speakers() -> None:
+    from btq_v2.renderer import denoise_ghost_speakers
+
+    # 1. Single-speaker video falsely split into short 5-char fragments -> collapsed cleanly into 1 speaker, 0 chars lost
+    solo_segs = [
+        TranscriptSegment(start="00:01", speaker="发言人1", text="今天我们来讨论反脆弱的核心原则与非对称收益结构。" * 4),
+        TranscriptSegment(start="00:40", speaker="发言人2", text="对吧？"),
+        TranscriptSegment(start="00:42", speaker="发言人1", text="在连续回合的博弈里，真正致命的风险是夜长梦多。" * 4),
+        TranscriptSegment(start="01:15", speaker="发言人2", text="好吧。"),
+    ]
+    cleaned_solo = denoise_ghost_speakers(solo_segs)
+    assert {s.speaker for s in cleaned_solo} == {"发言人1"}
+    joined_solo = "".join(s.text for s in cleaned_solo)
+    assert "对吧？" in joined_solo and "好吧。" in joined_solo
+
+    # 2. Genuine dual-speaker show + 3-char phantom speaker3 -> keeps real 2 speakers, removes phantom speaker3
+    dual_segs = [
+        TranscriptSegment(
+            start="00:01",
+            speaker="发言人1",
+            text="大家好，我是吃好睡好的玉米。今天继续邀请奇衡DK老师带我们拆解长护险与医疗后市场的核心逻辑，下面把时间交给老师。",
+        ),
+        TranscriptSegment(start="00:25", speaker="发言人3", text="首先。"),
+        TranscriptSegment(start="00:27", speaker="发言人2", text="小伙伴们大家好，今天我们深入拆解长护险如何撬动医疗后市场。" * 10),
+    ]
+    cleaned_dual = denoise_ghost_speakers(dual_segs)
+    assert {s.speaker for s in cleaned_dual} == {"发言人1", "发言人2"}
+    assert "首先。" in "".join(s.text for s in cleaned_dual)
+
+
+def test_tingwu_connect_retry_and_trans_id_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import httpx
+    from btq_v2.credentials import CredentialStore
+    from btq_v2.engines.tingwu import TingwuEngine
+
+    creds = CredentialStore(tmp_path / "runtime")
+    creds._has_security_cli = False
+    auth = {
+        "userId": 12345,
+        "userAgent": "pytest",
+        "cookies": [{"name": "sid", "value": "ok", "domain": ".aliyun.com", "path": "/", "expires": -1}],
+    }
+    creds.save_tingwu_auth(auth)
+    eng = TingwuEngine(creds, chrome_profile_dir=tmp_path / "chrome", tmp_dir=tmp_path / "tmp")
+
+    # 1. ConnectError retries safely even when retry_read_errors=False; ReadTimeout does NOT blind-retry
+    calls = {"n": 0}
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(_: float) -> None:
+        await orig_sleep(0)
+
+    monkeypatch.setattr("btq_v2.engines.tingwu.asyncio.sleep", fast_sleep)
+
+    class FakeResp:
+        status_code = 200
+        def json(self):
+            return {"success": True, "data": {"ok": 1}}
+
+    class FakeClientConnectThenOk:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def request(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise httpx.ConnectError("transient connect drop")
+            return FakeResp()
+
+    monkeypatch.setattr("btq_v2.engines.tingwu.httpx.AsyncClient", FakeClientConnectThenOk)
+    res = asyncio.run(eng._request_json(auth, "/api/trans/request?generatePutLink&c=web", method="POST", retries=3, retry_read_errors=False))
+    assert res["success"] is True and calls["n"] == 2
+
+    read_calls = {"n": 0}
+
+    class FakeClientReadTimeout:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def request(self, *args, **kwargs):
+            read_calls["n"] += 1
+            raise httpx.ReadTimeout("read timeout")
+
+    monkeypatch.setattr("btq_v2.engines.tingwu.httpx.AsyncClient", FakeClientReadTimeout)
+    with pytest.raises(RuntimeError, match="ReadTimeout"):
+        asyncio.run(eng._request_json(auth, "/api/trans/request?generatePutLink&c=web", method="POST", retries=3, retry_read_errors=False))
+    assert read_calls["n"] == 1  # never blind-retried ReadTimeout on creation!
+
+    # 2. transId checkpoint resume skips generatePutLink & OSS upload and goes straight to export
+    docx_sample = tmp_path / "resume.docx"
+    create_sample_tingwu_docx(docx_sample)
+    docx_bytes = docx_sample.read_bytes()
+    audio_file = tmp_path / "dummy.m4a"
+    audio_file.write_bytes(b"fake-audio")
+
+    actions_called: list[str] = []
+
+    async def fake_request_json(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        actions_called.append(str(action))
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "getTransStatus":
+            return {"success": True, "data": [{"transId": "tid_saved_999", "status": 0}]}
+        if action == "exportTrans":
+            return {"success": True, "data": {"exportTaskId": "exp_1"}}
+        if action == "getExportStatus":
+            return {"success": True, "data": {"exportUrls": [{"transIdStr": "tid_saved_999", "success": True, "url": "https://oss.example/out.docx"}]}}
+        raise AssertionError(f"Unexpected action called during resume: {action}")
+
+    class FakeDownloadClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def get(self, url):
+            class R:
+                status_code = 200
+                content = docx_bytes
+            return R()
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_json)
+    monkeypatch.setattr("btq_v2.engines.tingwu.httpx.AsyncClient", FakeDownloadClient)
+
+    ir = asyncio.run(eng.transcribe(audio_file, title="断点测试", resume_trans_id="tid_saved_999"))
+    assert "generatePutLink" not in actions_called
+    assert "syncPutLink" not in actions_called
+    assert "exportTrans" in actions_called
+    assert ir.metadata["trans_id"] == "tid_saved_999"
+    assert len(ir.segments) == 2
+
+
