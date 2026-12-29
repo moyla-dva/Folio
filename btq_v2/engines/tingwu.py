@@ -21,6 +21,8 @@ from btq_v2.renderer import parse_tingwu_docx_to_ir
 
 TINGWU_ORIGIN = "https://tingwu.aliyun.com"
 CHROME_PATH = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+ZERO_PROGRESS_STALL_SECONDS = 4 * 60.0
+ACTIVE_TRANS_CODES = {1, 3, 11}
 MIME_TYPES = {
     ".m4a": "audio/mp4",
     ".mp3": "audio/mpeg",
@@ -408,10 +410,18 @@ class TingwuEngine(TranscriptionEngine):
                     emit(f"检测到云端听悟任务已完成（transId={trans_id}），跳过上传直接导出…")
                     if on_progress:
                         on_progress(80)
-                elif row is not None and code in {1, 3, 11} and not str(row.get("statusMsg") or "").strip():
+                elif row is not None and code in ACTIVE_TRANS_CODES and not str(row.get("statusMsg") or "").strip():
                     cloud_age = self._extract_cloud_age_seconds(row, resume_trans_age_seconds)
                     zombie_limit = max(20 * 60.0, poll_timeout)
-                    if cloud_age is not None and cloud_age > zombie_limit:
+                    is_zero_progress_stall = (
+                        code == 1
+                        and "progress" in row
+                        and isinstance(row.get("progress"), (int, float))
+                        and float(row["progress"]) <= 0
+                        and cloud_age is not None
+                        and cloud_age >= ZERO_PROGRESS_STALL_SECONDS
+                    )
+                    if is_zero_progress_stall or (cloud_age is not None and cloud_age > zombie_limit):
                         emit(
                             f"旧听悟任务（{resume_trans_id}）已挂起超过 {int(cloud_age // 60)} 分钟仍未完成（疑似云端僵尸任务），放弃续接并重新上传…"
                         )
@@ -554,8 +564,10 @@ class TingwuEngine(TranscriptionEngine):
         started = time.time()
         pct = 40
         consecutive_poll_errors = 0
+        consecutive_missing_row = 0
         consecutive_status4 = 0
         resync_attempts = 0
+        zero_progress_since: float | None = None
         while time.time() - started < poll_timeout:
             check_cancel()
             try:
@@ -583,8 +595,16 @@ class TingwuEngine(TranscriptionEngine):
 
             rows = status_resp.get("data") or []
             row = rows[0] if isinstance(rows, list) and rows else None
-            if row is not None:
+            if row is None:
+                consecutive_missing_row += 1
+                if consecutive_missing_row >= 3:
+                    if on_trans_id:
+                        on_trans_id("")
+                    raise RuntimeError("听悟云端未找到该任务记录，已自动清理失效断点")
+            else:
+                consecutive_missing_row = 0
                 code = int(row.get("status", -1))
+                status_msg = str(row.get("statusMsg") or "").strip()
                 if code == 0:
                     break
                 if code == 4:
@@ -607,10 +627,24 @@ class TingwuEngine(TranscriptionEngine):
                         if on_trans_id:
                             on_trans_id("")
                         raise RuntimeError("听悟云端任务未完成同步或已异常中断（状态码 4）")
-                else:
+                elif code in ACTIVE_TRANS_CODES and not status_msg:
                     consecutive_status4 = 0
-                status_msg = str(row.get("statusMsg") or "").strip()
-                if code in {2, 5, 6, 7, 8, 9, 10} or (code != 0 and status_msg):
+                    raw_prog = row.get("progress")
+                    if code == 1 and "progress" in row and isinstance(raw_prog, (int, float)):
+                        if float(raw_prog) <= 0:
+                            if zero_progress_since is None:
+                                zero_progress_since = time.time()
+                            cloud_age = self._extract_cloud_age_seconds(row, time.time() - zero_progress_since)
+                            if (time.time() - zero_progress_since >= ZERO_PROGRESS_STALL_SECONDS) or (
+                                cloud_age is not None and cloud_age >= ZERO_PROGRESS_STALL_SECONDS
+                            ):
+                                if on_trans_id:
+                                    on_trans_id("")
+                                raise RuntimeError("听悟云端任务长时间停留在 0%（疑似假死），已自动清理失效断点")
+                        else:
+                            zero_progress_since = None
+                            pct = max(pct, min(82, 40 + int(float(raw_prog) * 0.42)))
+                else:
                     if on_trans_id:
                         on_trans_id("")
                     detail = f"状态码 {code}（{status_msg}）" if status_msg else f"状态码 {code}"
@@ -645,6 +679,7 @@ class TingwuEngine(TranscriptionEngine):
 
         export_url: str | None = None
         exp_started = time.time()
+        consecutive_export_errors = 0
         while time.time() - exp_started < 180:
             check_cancel()
             try:
@@ -655,7 +690,11 @@ class TingwuEngine(TranscriptionEngine):
                     json_body={"action": "getExportStatus", "exportTaskId": export_task_id},
                     retries=2,
                 )
+                consecutive_export_errors = 0
             except Exception as exc:
+                consecutive_export_errors += 1
+                if consecutive_export_errors >= 5:
+                    raise RuntimeError(f"连续 {consecutive_export_errors} 次轮询听悟导出状态失败：{exc or type(exc).__name__}") from exc
                 emit(f"导出状态轮询波动（{exc or type(exc).__name__}），稍后重试…")
                 await asyncio.sleep(2.5)
                 continue
@@ -673,11 +712,24 @@ class TingwuEngine(TranscriptionEngine):
 
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         docx_path = self.tmp_dir / f"{trans_id}.docx"
-        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, trust_env=False) as client:
-            dl = await client.get(export_url)
-            if dl.status_code >= 300:
-                raise RuntimeError(f"下载听悟导出文件失败：HTTP {dl.status_code}")
-            docx_path.write_bytes(dl.content)
+        for dl_attempt in range(1, 3):
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(120.0, connect=15.0),
+                    follow_redirects=True,
+                    trust_env=False,
+                ) as client:
+                    dl = await client.get(export_url)
+                    if dl.status_code >= 300:
+                        raise RuntimeError(f"下载听悟导出文件失败：HTTP {dl.status_code}")
+                    docx_path.write_bytes(dl.content)
+                break
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                if dl_attempt < 2:
+                    emit(f"下载听悟原文抖动（{type(exc).__name__}），自动重试…")
+                    await asyncio.sleep(2.0)
+                    continue
+                raise RuntimeError(f"下载听悟导出文件失败（{type(exc).__name__}）：{exc or '连接超时'}") from exc
 
         if on_progress:
             on_progress(95)

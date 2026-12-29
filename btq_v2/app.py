@@ -76,6 +76,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             shutdown_event.set()
+            pipeline.shutdown()
             events.publish("server_shutdown", {})
 
     app = FastAPI(title="声笺 · Folio", version=__version__, lifespan=lifespan)

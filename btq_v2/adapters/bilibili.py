@@ -451,6 +451,8 @@ class MediaUrlAdapter:
             "skip_download": True,
             "noplaylist": is_single,
             "extract_flat": False if (is_single or is_bili_video) else "in_playlist",
+            "socket_timeout": 20,
+            "retries": 3,
         }
         if cookie_file:
             opts["cookiefile"] = cookie_file
@@ -522,17 +524,24 @@ class MediaUrlAdapter:
         playlist_item: int | None = None,
         on_progress: Callable[[int], None] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
+        timeout_seconds: float = 600.0,
     ) -> Path:
-        return await asyncio.to_thread(
-            self._download_sync,
-            url,
-            external_id,
-            title,
-            dest_dir,
-            playlist_item,
-            on_progress,
-            is_cancelled,
-        )
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._download_sync,
+                    url,
+                    external_id,
+                    title,
+                    dest_dir,
+                    playlist_item,
+                    on_progress,
+                    is_cancelled,
+                ),
+                timeout=timeout_seconds,
+            )
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(f"音频下载超时（超过 {int(timeout_seconds // 60)} 分钟），已中止以防阻塞队列") from exc
 
     def _download_sync(
         self,
@@ -569,6 +578,9 @@ class MediaUrlAdapter:
             "outtmpl": outtmpl,
             "quiet": True,
             "no_warnings": True,
+            "socket_timeout": 20,
+            "retries": 3,
+            "fragment_retries": 3,
             "progress_hooks": [progress_hook],
             "postprocessors": [
                 {
@@ -585,8 +597,13 @@ class MediaUrlAdapter:
             opts["playlist_items"] = str(playlist_item)
 
         started = time.time() - 1
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.extract_info(url, download=True)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(url, download=True)
+        except Exception:
+            for part in dest_dir.glob(f"{stem}.*.part"):
+                part.unlink(missing_ok=True)
+            raise
 
         expected = dest_dir / f"{stem}.m4a"
         if expected.is_file():

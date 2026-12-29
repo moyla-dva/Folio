@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -56,6 +60,42 @@ class PipelineManager:
         self._download_sem = asyncio.Semaphore(2)
         self._transcribe_sem = asyncio.Semaphore(1)
         self._polish_sem = asyncio.Semaphore(2)
+        self._caffeinate_proc: subprocess.Popen[Any] | None = None
+
+    def _sync_sleep_assertion(self) -> None:
+        """Prevent macOS idle sleep while background jobs are running, auto-bound to server PID."""
+        if sys.platform != "darwin":
+            return
+        if self._tasks:
+            if self._caffeinate_proc is None or self._caffeinate_proc.poll() is not None:
+                caff = shutil.which("caffeinate")
+                if caff:
+                    try:
+                        self._caffeinate_proc = subprocess.Popen(
+                            [caff, "-i", "-w", str(os.getpid())],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    except OSError:
+                        self._caffeinate_proc = None
+        else:
+            self._release_sleep_assertion()
+
+    def _release_sleep_assertion(self) -> None:
+        proc = self._caffeinate_proc
+        self._caffeinate_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def shutdown(self) -> None:
+        self._release_sleep_assertion()
 
     def startup(self) -> None:
         interrupted = self.db.mark_interrupted_jobs()
@@ -281,6 +321,7 @@ class PipelineManager:
             task = asyncio.create_task(self._run_item_pipeline(job_id, item_id, engine=engine, force=force))
             self._tasks[job_id] = task
             created_jobs.append(job)
+        self._sync_sleep_assertion()
         return created_jobs
 
     def cancel_job(self, job_id: str) -> dict[str, Any] | None:
@@ -339,6 +380,7 @@ class PipelineManager:
         self._log(job_id, f"精校任务入队（模型：{model}）")
         task = asyncio.create_task(self._run_polish_job(job_id, item_id, base_url=base_url, api_key=api_key, model=model))
         self._tasks[job_id] = task
+        self._sync_sleep_assertion()
         return job
 
     async def _run_polish_job(
@@ -416,13 +458,13 @@ class PipelineManager:
         finally:
             self._tasks.pop(job_id, None)
             self._cancel_flags.discard(job_id)
+            self._sync_sleep_assertion()
 
     def _is_cancelled(self, job_id: str) -> bool:
         return job_id in self._cancel_flags
 
     async def _run_item_pipeline(self, job_id: str, item_id: int, *, engine: str, force: bool) -> None:
         try:
-            self._update_job(job_id, status="running", stage="preparing", progress=5)
             item = self.db.get_item(item_id)
             if not item:
                 raise RuntimeError("条目不存在")
@@ -435,7 +477,7 @@ class PipelineManager:
                 async with self._download_sem:
                     if self._is_cancelled(job_id):
                         raise asyncio.CancelledError()
-                    self._update_job(job_id, stage="fetching_audio", progress=10)
+                    self._update_job(job_id, status="running", stage="fetching_audio", progress=10)
                     self._update_item(item_id, state="fetching_audio", progress=5)
                     self._log(job_id, f"开始下载音频：{item['source_url']}")
                     cache_dir = self.settings.audio_cache_dir / safe_filename(item["collection_name"], fallback="inbox")
@@ -468,7 +510,7 @@ class PipelineManager:
             async with self._transcribe_sem:
                 if self._is_cancelled(job_id):
                     raise asyncio.CancelledError()
-                self._update_job(job_id, stage="transcribing", progress=48)
+                self._update_job(job_id, status="running", stage="transcribing", progress=48)
                 self._update_item(item_id, state="transcribing", progress=48)
                 transcriber = self.whisper if engine == "local_whisper" else self.tingwu
                 self._log(job_id, f"进入转录阶段（引擎：{transcriber.name}）")
@@ -563,6 +605,7 @@ class PipelineManager:
         finally:
             self._tasks.pop(job_id, None)
             self._cancel_flags.discard(job_id)
+            self._sync_sleep_assertion()
 
     # ---------- Maintenance & Export ----------
     def prune_audio_for_items(self, item_ids: list[int]) -> dict[str, Any]:

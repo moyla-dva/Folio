@@ -604,5 +604,101 @@ def test_tingwu_zombie_resume_and_dynamic_timeout(tmp_path: Path, monkeypatch: p
         )
     assert fail_cleared == ["tid_bad_2", ""]
 
+    # 4. Missing cloud row x3 fast-fails & clears transId
+    miss_cleared: list[str] = []
+
+    async def fake_request_missing_row(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "generatePutLink":
+            return {"success": True, "data": {"putLink": "https://oss.example/put", "getLink": "https://oss.example/get", "transId": "tid_gone"}}
+        if action == "syncPutLink":
+            return {"success": True}
+        if action == "getTransStatus":
+            return {"success": True, "data": []}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_missing_row)
+    with pytest.raises(RuntimeError, match="未找到该任务记录"):
+        asyncio.run(eng.transcribe(audio_file, title="云端记录丢失测试", on_trans_id=lambda tid: miss_cleared.append(tid)))
+    assert miss_cleared == ["tid_gone", ""]
+
+    # 5. Unknown status code (whitelist guard) & 0% cloud stall fast-fail + clear transId
+    unk_cleared: list[str] = []
+
+    async def fake_request_unknown_code(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "generatePutLink":
+            return {"success": True, "data": {"putLink": "https://oss.example/put", "getLink": "https://oss.example/get", "transId": "tid_unk"}}
+        if action == "syncPutLink":
+            return {"success": True}
+        if action == "getTransStatus":
+            return {"success": True, "data": [{"transId": "tid_unk", "status": 99}]}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_unknown_code)
+    with pytest.raises(RuntimeError, match="状态码 99"):
+        asyncio.run(eng.transcribe(audio_file, title="未知状态码白名单测试", on_trans_id=lambda tid: unk_cleared.append(tid)))
+    assert unk_cleared == ["tid_unk", ""]
+
+    stall_cleared: list[str] = []
+
+    async def fake_request_zero_stall(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "generatePutLink":
+            return {"success": True, "data": {"putLink": "https://oss.example/put", "getLink": "https://oss.example/get", "transId": "tid_zero"}}
+        if action == "syncPutLink":
+            return {"success": True}
+        if action == "getTransStatus":
+            now_ms = int(time.time() * 1000)
+            return {
+                "success": True,
+                "data": [
+                    {
+                        "transId": "tid_zero",
+                        "status": 1,
+                        "progress": 0,
+                        "transStartTime": now_ms - 5 * 60 * 1000,
+                        "serverCurrentTime": now_ms,
+                    }
+                ],
+            }
+        raise AssertionError(f"Unexpected action: {action}")
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_zero_stall)
+    with pytest.raises(RuntimeError, match="停留在 0%"):
+        asyncio.run(eng.transcribe(audio_file, title="零进度假死测试", on_trans_id=lambda tid: stall_cleared.append(tid)))
+    assert stall_cleared == ["tid_zero", ""]
+
+    # 6. Export status consecutive errors cap (5 tries) fails fast while PRESERVING transId
+    exp_saved: list[str] = []
+
+    async def fake_request_export_err(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "generatePutLink":
+            return {"success": True, "data": {"putLink": "https://oss.example/put", "getLink": "https://oss.example/get", "transId": "tid_exp_keep"}}
+        if action == "syncPutLink":
+            return {"success": True}
+        if action == "getTransStatus":
+            return {"success": True, "data": [{"transId": "tid_exp_keep", "status": 0}]}
+        if action == "exportTrans":
+            return {"success": True, "data": {"exportTaskId": "exp_err"}}
+        if action == "getExportStatus":
+            raise RuntimeError("transient export poll error")
+        raise AssertionError(f"Unexpected action: {action}")
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_export_err)
+    with pytest.raises(RuntimeError, match="连续 5 次轮询听悟导出状态失败"):
+        asyncio.run(eng.transcribe(audio_file, title="导出轮询上限测试", on_trans_id=lambda tid: exp_saved.append(tid)))
+    assert exp_saved == ["tid_exp_keep"]  # NOT cleared! Next retry exports directly!
+
+
 
 
