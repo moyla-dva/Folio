@@ -378,6 +378,15 @@
           <input id="col-name-input" type="text" required />
         </label>
         <label class="field">
+          <span>所属书架 / 作者分组（默认按作者自动归组，可自由修改）</span>
+          <input id="col-group-input" type="text" list="col-group-options" placeholder="如：奇衡DK-CAPITAL、交易体系、播客" />
+          <datalist id="col-group-options"></datalist>
+        </label>
+        <label class="check-row">
+          <input id="col-pinned-input" type="checkbox" />
+          <span>置顶到当前分组顶部</span>
+        </label>
+        <label class="field">
           <span>绑定来源 URL（配置后可一键检查更新）</span>
           <input id="col-url-input" type="text" placeholder="https://space.bilibili.com/.../favlist?fid=..." />
         </label>

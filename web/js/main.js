@@ -1,15 +1,17 @@
 import { apiDelete, apiGet, apiPatch, apiPost, subscribeEvents } from "./api.js";
 import {
+  groupedCollections,
   renderActivitySheet,
   renderCanvas,
   renderCmdResults,
+  renderGroupedSelectOptions,
   renderRail,
   renderSettingsSheet,
   renderStream,
   showToast,
   visibleEpisodes,
 } from "./render.js";
-import { escapeHtml, looksLikeBiliUploader, looksLikeMediaSource, state } from "./state.js";
+import { escapeHtml, looksLikeBiliUploader, looksLikeMediaSource, saveCollapsedGroups, state } from "./state.js";
 
 // ---------- Core Data Loading ----------
 async function refreshAll() {
@@ -253,10 +255,7 @@ function openMoveSheet(itemIds, label = "") {
   movingItemIds = itemIds;
   document.querySelector("#move-sheet-title").textContent = label || `移动 ${itemIds.length} 个条目到合集`;
   const sel = document.querySelector("#move-target-select");
-  sel.innerHTML = state.collections.map((c) => {
-    const selected = c.id === state.activeCollectionId ? "selected" : "";
-    return `<option value="${c.id}" ${selected}>${c.name}</option>`;
-  }).join("");
+  sel.innerHTML = renderGroupedSelectOptions(state.activeCollectionId, false);
   toggleSheet("move", true);
 }
 
@@ -327,6 +326,7 @@ function closeCmdPalette() {
 
 let cmdSearchTimer = null;
 let cmdUploaderGroups = [];
+let cmdUploaderName = "";
 
 async function loadUploaderGroupsInCmd(rawQuery) {
   const titleEl = document.querySelector("#cmd-up-title");
@@ -336,9 +336,11 @@ async function loadUploaderGroupsInCmd(rawQuery) {
   subEl.textContent = "收藏夹 / 合集 / 系列";
   listEl.innerHTML = `<div class="muted" style="padding:14px;text-align:center">正在拉取 B 站官方分组…</div>`;
   cmdUploaderGroups = [];
+  cmdUploaderName = "";
   try {
     const data = await apiGet(`/api/bilibili/uploader?q=${encodeURIComponent(rawQuery)}`);
     cmdUploaderGroups = data.groups || [];
+    cmdUploaderName = data.uploader || "";
     titleEl.textContent = `${data.uploader || rawQuery} · ${cmdUploaderGroups.length} 个官方分组`;
     subEl.textContent = "勾选想导入或补齐的分组";
     if (!cmdUploaderGroups.length) {
@@ -393,6 +395,7 @@ document.querySelector("#btn-cmd-up-import").addEventListener("click", async () 
         source_type: grp.source_type,
         collection_id: grp.local_collection_id || null,
         collection_name: grp.local_collection_id ? null : grp.title,
+        group_name: cmdUploaderName || null,
         auto_run: autoRun,
         engine,
       });
@@ -580,7 +583,38 @@ window.addEventListener("drop", (e) => {
 });
 
 // ---------- Rail & Stream Interactions ----------
-document.querySelector("#collection-list").addEventListener("click", (e) => {
+async function toggleCollectionPin(col) {
+  const nextPinned = !Boolean(col.pinned);
+  try {
+    await apiPatch(`/api/collections/${col.id}`, { pinned: nextPinned });
+    showToast(nextPinned ? `已置顶「${col.name}」` : `已取消置顶「${col.name}」`);
+    await refreshAll();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+const colListEl = document.querySelector("#collection-list");
+
+colListEl.addEventListener("click", (e) => {
+  const toggleHead = e.target.closest("[data-toggle-group]");
+  if (toggleHead) {
+    const gname = toggleHead.dataset.toggleGroup;
+    if (state.collapsedGroups.has(gname)) state.collapsedGroups.delete(gname);
+    else state.collapsedGroups.add(gname);
+    saveCollapsedGroups();
+    renderRail();
+    return;
+  }
+
+  const pinBtn = e.target.closest("[data-pin-col]");
+  if (pinBtn) {
+    e.stopPropagation();
+    const col = state.collections.find((c) => c.id === Number(pinBtn.dataset.pinCol));
+    if (col) toggleCollectionPin(col);
+    return;
+  }
+
   const row = e.target.closest("[data-col-id]");
   if (!row) return;
   state.selectMode = false;
@@ -588,6 +622,96 @@ document.querySelector("#collection-list").addEventListener("click", (e) => {
   state.filterQuery = "";
   document.querySelector("#stream-search").value = "";
   loadCollection(Number(row.dataset.colId));
+});
+
+colListEl.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const row = e.target.closest("[data-col-id]");
+  if (!row) return;
+  e.preventDefault();
+  loadCollection(Number(row.dataset.colId));
+});
+
+// Drag & Drop reordering within a group or across groups
+let dragColId = null;
+let dragSourceGroup = "";
+
+function clearColDropIndicators() {
+  colListEl.querySelectorAll(".drop-before, .drop-after, .is-drop-target").forEach((el) => {
+    el.classList.remove("drop-before", "drop-after", "is-drop-target");
+  });
+}
+
+colListEl.addEventListener("dragstart", (e) => {
+  const row = e.target.closest("[data-col-id]");
+  if (!row) return;
+  dragColId = Number(row.dataset.colId);
+  dragSourceGroup = row.dataset.groupName || "";
+  row.classList.add("is-dragging");
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/x-folio-col", String(dragColId));
+});
+
+colListEl.addEventListener("dragend", () => {
+  dragColId = null;
+  dragSourceGroup = "";
+  colListEl.querySelectorAll(".is-dragging").forEach((el) => el.classList.remove("is-dragging"));
+  clearColDropIndicators();
+});
+
+colListEl.addEventListener("dragover", (e) => {
+  if (!dragColId) return;
+  const row = e.target.closest("[data-col-id]");
+  const head = e.target.closest("[data-toggle-group]");
+  if (!row && !head) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  clearColDropIndicators();
+  if (row && Number(row.dataset.colId) !== dragColId) {
+    const rect = row.getBoundingClientRect();
+    const isBefore = e.clientY < rect.top + rect.height / 2;
+    row.classList.add(isBefore ? "drop-before" : "drop-after");
+  } else if (head) {
+    head.classList.add("is-drop-target");
+  }
+});
+
+colListEl.addEventListener("drop", async (e) => {
+  if (!dragColId) return;
+  const row = e.target.closest("[data-col-id]");
+  const head = e.target.closest("[data-toggle-group]");
+  if (!row && !head) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  const movedId = dragColId;
+  const srcGroup = dragSourceGroup;
+  const targetGroup = row ? (row.dataset.groupName || "") : (head.dataset.toggleGroup || "");
+  const isBefore = row ? row.classList.contains("drop-before") : false;
+  const targetColId = row ? Number(row.dataset.colId) : null;
+  clearColDropIndicators();
+  if (targetColId === movedId && targetGroup === srcGroup) return;
+
+  const grp = groupedCollections().find((g) => g.name === targetGroup);
+  const ids = (grp ? grp.cols.map((c) => c.id) : []).filter((id) => id !== movedId);
+  if (targetColId !== null) {
+    const idx = ids.indexOf(targetColId);
+    if (idx >= 0) ids.splice(isBefore ? idx : idx + 1, 0, movedId);
+    else ids.push(movedId);
+  } else {
+    ids.unshift(movedId);
+  }
+
+  try {
+    state.collapsedGroups.delete(targetGroup);
+    saveCollapsedGroups();
+    const res = await apiPost("/api/collections/reorder", { ordered_ids: ids, group_name: targetGroup });
+    state.collections = res.collections || state.collections;
+    renderRail();
+    if (targetGroup !== srcGroup) showToast(`已移至「${targetGroup}」`);
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.querySelector("#episode-list").addEventListener("click", (e) => {
@@ -656,7 +780,9 @@ document.querySelector("#collection-list").addEventListener("contextmenu", (e) =
   const col = state.collections.find((c) => c.id === Number(row.dataset.colId));
   if (!col) return;
   showContextMenu(e.clientX, e.clientY, [
-    { label: "编辑合集与来源绑定", action: () => openColSheet(col) },
+    { label: col.pinned ? "取消置顶" : "★ 置顶到分组顶部", action: () => toggleCollectionPin(col) },
+    { label: "编辑合集与分组 / 来源", action: () => openColSheet(col) },
+    { sep: true },
     {
       label: "检查来源更新",
       disabled: !col.source_url,
@@ -980,8 +1106,10 @@ document.querySelector("#btn-export-col").addEventListener("click", () => toggle
 
 function openColSheet(col = null) {
   state.editingCollectionId = col ? col.id : null;
-  document.querySelector("#col-sheet-title").textContent = col ? "编辑合集与来源绑定" : "新建合集";
+  document.querySelector("#col-sheet-title").textContent = col ? "编辑合集与分组设置" : "新建合集";
   document.querySelector("#col-name-input").value = col?.name || "";
+  document.querySelector("#col-group-input").value = col?.group_name && col.group_name !== "未归类" ? col.group_name : "";
+  document.querySelector("#col-pinned-input").checked = Boolean(col?.pinned);
   document.querySelector("#col-url-input").value = col?.source_url || "";
   document.querySelector("#col-type-input").value = col?.source_type || "manual";
   document.querySelector("#col-speaker-mode-input").value = col?.speaker_mode || "single";
@@ -1049,6 +1177,8 @@ document.querySelector("#col-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const payload = {
     name: document.querySelector("#col-name-input").value.trim(),
+    group_name: document.querySelector("#col-group-input").value.trim(),
+    pinned: document.querySelector("#col-pinned-input").checked,
     source_url: document.querySelector("#col-url-input").value.trim(),
     source_type: document.querySelector("#col-type-input").value,
     speaker_mode: document.querySelector("#col-speaker-mode-input").value,

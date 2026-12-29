@@ -18,33 +18,78 @@ export function showToast(message) {
   showToast._t = setTimeout(() => el.classList.remove("is-visible"), 2400);
 }
 
+export function groupedCollections() {
+  const map = new Map();
+  for (const col of state.collections || []) {
+    const g = (col.group_name || col.uploader || "").trim() || "未归类";
+    if (!map.has(g)) map.set(g, { name: g, cols: [], totalItems: 0 });
+    const bucket = map.get(g);
+    bucket.cols.push(col);
+    bucket.totalItems += Number(col.item_count || 0);
+  }
+  return [...map.values()];
+}
+
+export function renderGroupedSelectOptions(selectedId = null, includeAuto = false) {
+  const groups = groupedCollections();
+  const autoOpt = includeAuto ? `<option value="">自动按来源命名</option>` : "";
+  return autoOpt + groups.map((grp) => `
+    <optgroup label="${escapeHtml(grp.name)}">
+      ${grp.cols.map((c) => {
+        const sel = selectedId !== null && Number(selectedId) === Number(c.id) ? "selected" : "";
+        return `<option value="${c.id}" ${sel}>${escapeHtml(c.name)}</option>`;
+      }).join("")}
+    </optgroup>
+  `).join("");
+}
+
 export function renderRail() {
   const list = document.querySelector("#collection-list");
+  const groups = groupedCollections();
   if (!state.collections.length) {
     list.innerHTML = `<div class="muted" style="padding:12px 10px">还没有合集，按 ⌘K 投入链接或新建合集</div>`;
   } else {
-    list.innerHTML = state.collections.map((col) => {
-      const active = col.id === state.activeCollectionId;
-      const done = col.done_count || 0;
-      const total = col.item_count || 0;
-      const countText = done === total ? String(total) : `${done}/${total}`;
+    list.innerHTML = groups.map((grp) => {
+      const collapsed = state.collapsedGroups.has(grp.name);
+      const rowsHtml = grp.cols.map((col) => {
+        const active = col.id === state.activeCollectionId;
+        const pinned = Boolean(col.pinned);
+        const done = col.done_count || 0;
+        const total = col.item_count || 0;
+        const countText = done === total ? String(total) : `${done}/${total}`;
+        return `
+          <div class="col-row ${active ? "is-active" : ""}" data-col-id="${col.id}" data-group-name="${escapeHtml(grp.name)}" draggable="true" role="button" tabindex="0" title="${escapeHtml(col.name)}（可拖拽调序）">
+            <span class="col-dot"></span>
+            <span class="col-name">${escapeHtml(col.name)}</span>
+            <button class="col-pin-btn ${pinned ? "is-pinned" : ""}" data-pin-col="${col.id}" type="button" title="${pinned ? "取消置顶" : "置顶到顶部"}">${pinned ? "★" : "☆"}</button>
+            <span class="col-count">${countText}</span>
+          </div>
+        `;
+      }).join("");
       return `
-        <button class="col-row ${active ? "is-active" : ""}" data-col-id="${col.id}" title="${escapeHtml(col.name)}">
-          <span class="col-dot"></span>
-          <span class="col-name">${escapeHtml(col.name)}</span>
-          <span class="col-count">${countText}</span>
-        </button>
+        <section class="col-group ${collapsed ? "is-collapsed" : ""}" data-group-box="${escapeHtml(grp.name)}">
+          <button class="col-group-head" data-toggle-group="${escapeHtml(grp.name)}" type="button" title="点击折叠或展开「${escapeHtml(grp.name)}」">
+            <span class="col-group-chev">▾</span>
+            <span class="col-group-name">${escapeHtml(grp.name)}</span>
+            <span class="col-group-count">${grp.totalItems}</span>
+          </button>
+          <div class="col-group-items">${rowsHtml}</div>
+        </section>
       `;
     }).join("");
   }
 
-  // Update collection selector inside ⌘K capture panel
+  // Update group autocomplete datalist in collection edit modal
+  const dl = document.querySelector("#col-group-options");
+  if (dl) {
+    dl.innerHTML = groups.map((g) => `<option value="${escapeHtml(g.name)}"></option>`).join("");
+  }
+
+  // Update collection selector inside ⌘K capture panel (grouped by author/shelf)
   const sel = document.querySelector("#cmd-capture-col");
   if (sel) {
     const prev = sel.value;
-    sel.innerHTML = `<option value="">自动按来源命名</option>` + state.collections.map(
-      (c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`,
-    ).join("");
+    sel.innerHTML = renderGroupedSelectOptions(prev ? Number(prev) : null, true);
     if (prev) sel.value = prev;
   }
 

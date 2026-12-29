@@ -739,5 +739,40 @@ def test_tingwu_zombie_resume_and_dynamic_timeout(tmp_path: Path, monkeypatch: p
     assert exp_saved == ["tid_exp_keep"]  # NOT cleared! Next retry exports directly!
 
 
+def test_collection_grouping_pin_and_reorder(tmp_path: Path) -> None:
+    cfg = make_test_settings(tmp_path)
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # Create collections across two authors including a yearly series
+    c_2020 = client.post("/api/collections", json={"name": "奇衡涨知识2020", "group_name": "奇衡DK-CAPITAL"}).json()["collection"]
+    c_course = client.post("/api/collections", json={"name": "卖艺：出货的艺术", "group_name": "奇衡DK-CAPITAL"}).json()["collection"]
+    c_2026 = client.post("/api/collections", json={"name": "奇衡涨知识2026", "group_name": "奇衡DK-CAPITAL"}).json()["collection"]
+    c_other = client.post("/api/collections", json={"name": "播客精选", "group_name": "其他作者"}).json()["collection"]
+
+    # Smart ordering: systematic course before yearly series (2026 -> 2020)
+    cols = client.get("/api/collections").json()["collections"]
+    qh_names = [c["name"] for c in cols if c["group_name"] == "奇衡DK-CAPITAL"]
+    assert qh_names == ["卖艺：出货的艺术", "奇衡涨知识2026", "奇衡涨知识2020"]
+
+    # Pin 2020 -> rises to the top of its group
+    r_pin = client.patch(f"/api/collections/{c_2020['id']}", json={"pinned": True})
+    assert r_pin.status_code == 200
+    cols_pinned = client.get("/api/collections").json()["collections"]
+    qh_pinned = [c["name"] for c in cols_pinned if c["group_name"] == "奇衡DK-CAPITAL"]
+    assert qh_pinned[0] == "奇衡涨知识2020"
+
+    # Unpin & drag-reorder across groups
+    client.patch(f"/api/collections/{c_2020['id']}", json={"pinned": False})
+    r_re = client.post(
+        "/api/collections/reorder",
+        json={"ordered_ids": [c_2026["id"], c_course["id"], c_other["id"]], "group_name": "奇衡DK-CAPITAL"},
+    )
+    assert r_re.status_code == 200
+    re_cols = [c for c in r_re.json()["collections"] if c["group_name"] == "奇衡DK-CAPITAL"]
+    assert [c["id"] for c in re_cols[:3]] == [c_2026["id"], c_course["id"], c_other["id"]]
+
+
+
 
 

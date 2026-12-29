@@ -26,6 +26,7 @@ class CaptureRequest(BaseModel):
     source_type: str = Field(default="auto")
     collection_id: int | None = None
     collection_name: str | None = None
+    group_name: str | None = None
     auto_run: bool = True
     engine: str = Field(default="tingwu")
 
@@ -35,6 +36,8 @@ class CollectionCreateRequest(BaseModel):
     description: str = ""
     source_url: str | None = None
     source_type: str | None = None
+    group_name: str = ""
+    pinned: bool = False
     glossary_hints: str = ""
     speaker_mode: SpeakerMode = "single"
 
@@ -44,9 +47,17 @@ class CollectionUpdateRequest(BaseModel):
     description: str | None = None
     source_url: str | None = None
     source_type: str | None = None
+    group_name: str | None = None
+    pinned: bool | None = None
+    display_order: int | None = None
     sort_mode: SortMode | None = None
     glossary_hints: str | None = None
     speaker_mode: SpeakerMode | None = None
+
+
+class CollectionReorderRequest(BaseModel):
+    ordered_ids: list[int] = Field(..., min_length=1)
+    group_name: str | None = None
 
 
 class ItemActionRequest(BaseModel):

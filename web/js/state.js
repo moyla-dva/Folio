@@ -1,6 +1,23 @@
+function loadCollapsedGroups() {
+  try {
+    const raw = localStorage.getItem("folio.collapsedGroups");
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveCollapsedGroups() {
+  try {
+    localStorage.setItem("folio.collapsedGroups", JSON.stringify([...state.collapsedGroups]));
+  } catch {}
+}
+
 export const state = {
   status: null,
   collections: [],
+  collapsedGroups: loadCollapsedGroups(),
   activeCollectionId: null,
   items: [],
   activeItemId: null,

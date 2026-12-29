@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+
+YEARLY_SUFFIX_RE = re.compile(r"^(.*?)(20\d{2})$")
+YEARLY_HINT_RE = re.compile(r"(涨知识|看财经|合集|动态|周报|月报|日记).*?(20\d{2})")
 
 
 SCHEMA_SQL = """
@@ -164,6 +170,12 @@ class Database:
             conn.execute("ALTER TABLE collections ADD COLUMN glossary_hints TEXT NOT NULL DEFAULT ''")
         if "speaker_mode" not in col_names:
             conn.execute("ALTER TABLE collections ADD COLUMN speaker_mode TEXT NOT NULL DEFAULT 'single'")
+        if "group_name" not in col_names:
+            conn.execute("ALTER TABLE collections ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
+        if "pinned" not in col_names:
+            conn.execute("ALTER TABLE collections ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        if "display_order" not in col_names:
+            conn.execute("ALTER TABLE collections ADD COLUMN display_order INTEGER")
 
         item_names = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
         if "polished_ir_path" not in item_names:
@@ -204,6 +216,58 @@ class Database:
         return self.get_settings()
 
     # ---------- Collections ----------
+    @staticmethod
+    def _sort_collections(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Group-aware, stable ordering: pinned -> custom display_order -> systematic courses -> yearly series (desc)."""
+        # Detect multi-year series within each group (e.g. 奇衡涨知识2026..2020)
+        by_group: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            g = str(r.get("group_name") or "").strip() or "未归类"
+            r["group_name"] = g
+            r["pinned"] = bool(r.get("pinned"))
+            by_group.setdefault(g, []).append(r)
+
+        def yearly_info(name: str, group_cols: list[dict[str, Any]]) -> tuple[int, int]:
+            """Return (is_yearly_bucket, -year) so systematic courses (0) come before yearly series (1, newest first)."""
+            clean = name.strip()
+            m_hint = YEARLY_HINT_RE.search(clean)
+            if m_hint:
+                return (1, -int(m_hint.group(2)))
+            m_suf = YEARLY_SUFFIX_RE.match(clean)
+            if m_suf:
+                prefix = re.sub(r"[\s\-_·:：]+$", "", m_suf.group(1))
+                same_prefix = sum(
+                    1
+                    for other in group_cols
+                    if (om := YEARLY_SUFFIX_RE.match(str(other.get("name") or "").strip()))
+                    and re.sub(r"[\s\-_·:：]+$", "", om.group(1)) == prefix
+                )
+                if same_prefix >= 2:
+                    return (1, -int(m_suf.group(2)))
+            return (0, 0)
+
+        def group_sort_key(item: tuple[str, list[dict[str, Any]]]) -> tuple[Any, ...]:
+            gname, gcols = item
+            is_misc = 1 if gname in {"未归类", "本地导入", "收件箱"} else 0
+            has_pin = 0 if any(c.get("pinned") for c in gcols) else 1
+            total_items = sum(int(c.get("item_count") or 0) for c in gcols)
+            return (is_misc, has_pin, -total_items, gname.lower())
+
+        ordered: list[dict[str, Any]] = []
+        for _gname, gcols in sorted(by_group.items(), key=group_sort_key):
+            gcols.sort(
+                key=lambda c: (
+                    0 if c.get("pinned") else 1,
+                    0 if c.get("display_order") is not None else 1,
+                    int(c["display_order"]) if c.get("display_order") is not None else 0,
+                    *yearly_info(str(c.get("name") or ""), gcols),
+                    str(c.get("first_published_at") or "9999-99-99"),
+                    int(c.get("id") or 0),
+                )
+            )
+            ordered.extend(gcols)
+        return ordered
+
     def list_collections(self) -> list[dict[str, Any]]:
         with self.session() as conn:
             rows = conn.execute(
@@ -216,14 +280,29 @@ class Database:
                     SUM(CASE WHEN i.state IN ('queued', 'fetching_audio', 'transcribing', 'rendering') THEN 1 ELSE 0 END) AS active_count,
                     SUM(CASE WHEN i.audio_path != '' AND i.audio_pruned = 0 THEN 1 ELSE 0 END) AS audio_count,
                     COALESCE(SUM(CASE WHEN i.audio_pruned = 0 THEN i.audio_size_bytes ELSE 0 END), 0) AS audio_bytes,
-                    COALESCE(SUM(i.char_count), 0) AS total_chars
+                    COALESCE(SUM(i.char_count), 0) AS total_chars,
+                    MIN(NULLIF(i.published_at, '')) AS first_published_at,
+                    (
+                        SELECT i2.uploader
+                        FROM items i2
+                        WHERE i2.collection_id = c.id AND i2.uploader != ''
+                        GROUP BY i2.uploader
+                        ORDER BY COUNT(*) DESC
+                        LIMIT 1
+                    ) AS inferred_uploader
                 FROM collections c
                 LEFT JOIN items i ON i.collection_id = c.id
                 GROUP BY c.id
-                ORDER BY c.updated_at DESC, c.id DESC
                 """
             ).fetchall()
-        return [dict(row) for row in rows]
+        decoded: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            inferred = str(d.pop("inferred_uploader", "") or "").strip()
+            if not str(d.get("group_name") or "").strip():
+                d["group_name"] = str(d.get("uploader") or "").strip() or inferred or "未归类"
+            decoded.append(d)
+        return self._sort_collections(decoded)
 
     def get_collection(self, collection_id: int) -> dict[str, Any] | None:
         with self.session() as conn:
@@ -245,8 +324,10 @@ class Database:
         source_type: str = "manual",
         source_id: str = "",
         uploader: str = "",
+        group_name: str = "",
     ) -> dict[str, Any]:
         now = time.time()
+        effective_group = group_name.strip() or uploader.strip()
         with self.session() as conn:
             existing = conn.execute("SELECT * FROM collections WHERE name = ?", (name,)).fetchone()
             if existing:
@@ -259,6 +340,8 @@ class Database:
                     updates["source_id"] = source_id
                 if uploader and not existing["uploader"]:
                     updates["uploader"] = uploader
+                if effective_group and not existing["group_name"]:
+                    updates["group_name"] = effective_group
                 set_clause = ", ".join(f"{k} = ?" for k in updates)
                 conn.execute(
                     f"UPDATE collections SET {set_clause} WHERE id = ?",
@@ -269,10 +352,10 @@ class Database:
 
             cur = conn.execute(
                 """
-                INSERT INTO collections(name, slug, description, source_url, source_type, source_id, uploader, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO collections(name, slug, description, source_url, source_type, source_id, uploader, group_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name, slug, description, source_url, source_type, source_id, uploader, now, now),
+                (name, slug, description, source_url, source_type, source_id, uploader, effective_group, now, now),
             )
             row = conn.execute("SELECT * FROM collections WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
@@ -288,12 +371,24 @@ class Database:
             "source_type",
             "source_id",
             "uploader",
+            "group_name",
+            "pinned",
+            "display_order",
             "sort_mode",
             "last_synced_at",
             "glossary_hints",
             "speaker_mode",
         }
-        payload = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        payload: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "display_order":
+                payload[k] = v  # allow None to reset custom order
+            elif k == "pinned" and v is not None:
+                payload[k] = 1 if v else 0
+            elif v is not None:
+                payload[k] = v
         if not payload:
             return self.get_collection(collection_id)
         payload["updated_at"] = time.time()
@@ -302,6 +397,23 @@ class Database:
             conn.execute(f"UPDATE collections SET {set_clause} WHERE id = ?", (*payload.values(), collection_id))
             row = conn.execute("SELECT * FROM collections WHERE id = ?", (collection_id,)).fetchone()
         return dict(row) if row else None
+
+    def reorder_collections(self, ordered_ids: list[int], *, group_name: str | None = None) -> list[dict[str, Any]]:
+        now = time.time()
+        clean_group = group_name.strip() if isinstance(group_name, str) else None
+        with self.session() as conn:
+            for idx, col_id in enumerate(ordered_ids, start=1):
+                if clean_group is not None:
+                    conn.execute(
+                        "UPDATE collections SET group_name = ?, display_order = ?, updated_at = ? WHERE id = ?",
+                        (clean_group, idx, now, col_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE collections SET display_order = ?, updated_at = ? WHERE id = ?",
+                        (idx, now, col_id),
+                    )
+        return self.list_collections()
 
     def delete_collection(self, collection_id: int) -> bool:
         with self.session() as conn:

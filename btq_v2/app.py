@@ -25,6 +25,7 @@ from btq_v2.importer import import_from_v1_readonly
 from btq_v2.models import (
     CaptureRequest,
     CollectionCreateRequest,
+    CollectionReorderRequest,
     CollectionUpdateRequest,
     CookieSaveRequest,
     ExportRequest,
@@ -245,16 +246,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             description=req.description,
             source_url=(req.source_url or "").strip(),
             source_type=(req.source_type or ("favorite" if req.source_url else "manual")).strip(),
+            group_name=req.group_name.strip(),
         )
         extra: dict[str, Any] = {}
         if req.glossary_hints.strip():
             extra["glossary_hints"] = req.glossary_hints.strip()
         if req.speaker_mode:
             extra["speaker_mode"] = req.speaker_mode
+        if req.pinned:
+            extra["pinned"] = True
         if extra:
             col = db.update_collection(col["id"], extra) or col
         events.publish("collections_changed", {"collection_id": col["id"]})
         return {"collection": col}
+
+    @app.post("/api/collections/reorder")
+    async def reorder_collections(req: CollectionReorderRequest) -> dict[str, Any]:
+        cols = db.reorder_collections(req.ordered_ids, group_name=req.group_name)
+        events.publish("collections_changed", {})
+        return {"collections": cols}
 
     @app.patch("/api/collections/{collection_id}")
     async def update_collection(collection_id: int, req: CollectionUpdateRequest) -> dict[str, Any]:
@@ -262,6 +272,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if "name" in fields:
             fields["name"] = fields["name"].strip()
             fields["slug"] = safe_filename(fields["name"], fallback="collection")
+        if "group_name" in fields:
+            fields["group_name"] = fields["group_name"].strip()
         updated = db.update_collection(collection_id, fields)
         if not updated:
             raise HTTPException(status_code=404, detail="合集不存在")
@@ -313,6 +325,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 source_type=req.source_type,
                 collection_id=req.collection_id,
                 collection_name=req.collection_name,
+                group_name=req.group_name,
                 auto_run=req.auto_run,
                 engine=req.engine,
             )

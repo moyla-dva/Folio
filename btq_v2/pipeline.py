@@ -133,6 +133,7 @@ class PipelineManager:
         source_type: str = "auto",
         collection_id: int | None = None,
         collection_name: str | None = None,
+        group_name: str | None = None,
         auto_run: bool = True,
         engine: str = "tingwu",
     ) -> dict[str, Any]:
@@ -146,13 +147,18 @@ class PipelineManager:
             target_name = (collection_name or "").strip() or (
                 resolved.title if len(resolved.items) > 1 else "收件箱"
             )
+            inferred_uploader = (group_name or "").strip() or resolved.uploader or next(
+                (entry.uploader for entry in resolved.items if entry.uploader),
+                "",
+            )
             collection = self.db.ensure_collection(
                 target_name,
                 slug=safe_filename(target_name, fallback="inbox"),
                 source_url=resolved.source_url if len(resolved.items) > 1 else "",
                 source_type=resolved.source_type if len(resolved.items) > 1 else "manual",
                 source_id=resolved.source_id if len(resolved.items) > 1 else "",
-                uploader=resolved.uploader,
+                uploader=inferred_uploader,
+                group_name=(group_name or "").strip() or inferred_uploader,
             )
 
         if len(resolved.items) > 1 and collection.get("source_url"):
