@@ -264,7 +264,7 @@ export function renderCanvas() {
   const verBtn = document.querySelector("#btn-toggle-version");
   if (verBtn) {
     verBtn.hidden = !hasPolished || state.format === "diff";
-    verBtn.textContent = tr.active_version === "raw" ? "当前：原文 ⇄" : "当前：精校版 ⇄";
+    verBtn.textContent = tr.active_version === "raw" ? "原稿 ⇄" : "精校版 ⇄";
   }
 
   document.querySelectorAll("#format-switcher .seg-btn").forEach((b) => {
