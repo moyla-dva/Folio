@@ -62,10 +62,18 @@
 
         <div class="stream-controls">
           <input class="stream-search" id="stream-search" type="search" placeholder="筛选当前合集…" />
-          <div class="filter-tabs" id="stream-filters">
-            <button class="filter-tab is-active" data-state="all" type="button">全部</button>
-            <button class="filter-tab" data-state="pending" type="button">未完成</button>
-            <button class="filter-tab" data-state="error" type="button">异常</button>
+          <div class="stream-filter-row">
+            <div class="filter-tabs" id="stream-filters">
+              <button class="filter-tab is-active" data-state="all" type="button">全部</button>
+              <button class="filter-tab" data-state="pending" type="button">未完成</button>
+              <button class="filter-tab" data-state="error" type="button">异常</button>
+            </div>
+            <select class="sort-select" id="stream-sort" title="切换合集排序方式">
+              <option value="date_asc">时间正序</option>
+              <option value="date_desc">最新在前</option>
+              <option value="smart">按课号</option>
+              <option value="source">原顺序</option>
+            </select>
           </div>
         </div>
 

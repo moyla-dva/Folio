@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS collections (
     source_type TEXT NOT NULL DEFAULT 'manual',
     source_id TEXT NOT NULL DEFAULT '',
     uploader TEXT NOT NULL DEFAULT '',
-    sort_mode TEXT NOT NULL DEFAULT 'smart',
+    sort_mode TEXT NOT NULL DEFAULT 'date_asc',
     last_synced_at REAL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
@@ -316,7 +316,15 @@ class Database:
         collection_id: int | None = None,
         state: str | None = None,
         query: str | None = None,
+        sort_mode: str | None = None,
     ) -> list[dict[str, Any]]:
+        effective_sort = sort_mode
+        if effective_sort is None and collection_id is not None:
+            col = self.get_collection(collection_id)
+            effective_sort = str((col or {}).get("sort_mode") or "date_asc")
+        if effective_sort not in {"date_asc", "date_desc", "smart", "source"}:
+            effective_sort = "date_asc"
+
         sql = """
             SELECT i.*, c.name AS collection_name, c.slug AS collection_slug
             FROM items i
@@ -338,7 +346,16 @@ class Database:
             like = f"%{query.strip()}%"
             sql += " AND (i.title LIKE ? OR i.external_id LIKE ? OR i.uploader LIKE ? OR c.name LIKE ?)"
             params.extend([like, like, like, like])
-        sql += " ORDER BY COALESCE(i.episode_order, 999999) ASC, COALESCE(i.source_index, 999999) ASC, i.published_at ASC, i.title ASC"
+
+        if effective_sort == "date_desc":
+            sql += " ORDER BY CASE WHEN i.published_at = '' THEN 1 ELSE 0 END ASC, i.published_at DESC, COALESCE(i.episode_order, -1) DESC, i.id DESC"
+        elif effective_sort == "smart":
+            sql += " ORDER BY COALESCE(i.episode_order, 999999) ASC, CASE WHEN i.published_at = '' THEN 1 ELSE 0 END ASC, i.published_at ASC, i.id ASC"
+        elif effective_sort == "source":
+            sql += " ORDER BY COALESCE(i.source_index, 999999) ASC, i.published_at ASC, i.id ASC"
+        else:
+            sql += " ORDER BY CASE WHEN i.published_at = '' THEN 1 ELSE 0 END ASC, i.published_at ASC, COALESCE(i.episode_order, 999999) ASC, i.id ASC"
+
         with self.session() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]

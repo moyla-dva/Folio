@@ -97,6 +97,11 @@ export function renderStream() {
     : "—";
   document.querySelector("#btn-sync-col").disabled = !(col && col.source_url);
   document.querySelector("#btn-toggle-select").classList.toggle("is-active", state.selectMode);
+  const sortEl = document.querySelector("#stream-sort");
+  if (sortEl) {
+    sortEl.disabled = !col;
+    sortEl.value = col?.sort_mode || "date_asc";
+  }
 
   const episodes = visibleEpisodes();
   const list = document.querySelector("#episode-list");
@@ -105,7 +110,9 @@ export function renderStream() {
   } else {
     list.innerHTML = episodes.map((item, idx) => {
       const active = item.id === state.activeItemId;
-      const order = item.episode_order || item.source_index || idx + 1;
+      const order = item.episode_order !== null && item.episode_order !== undefined
+        ? item.episode_order
+        : idx + 1;
       const checked = state.selectedIds.has(item.id) ? "checked" : "";
       let dotHtml = "";
       if (["queued", "fetching_audio", "transcribing", "rendering"].includes(item.state)) {
@@ -166,7 +173,7 @@ export function renderCanvas() {
       <div class="canvas-empty">
         <div class="empty-glyph">¶</div>
         <h2>选择一篇文稿开始阅读</h2>
-        <p>按 <kbd>⌘K</kbd> 随时检索 93 万字全文或粘贴新链接，或直接将本地音视频拖进窗口。</p>
+        <p>按 <kbd>⌘K</kbd> 随时检索全部文稿或粘贴新链接，或直接将本地音视频拖进窗口。</p>
       </div>
     `;
     return;

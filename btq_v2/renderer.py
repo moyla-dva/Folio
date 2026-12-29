@@ -338,8 +338,10 @@ def write_clean_output_md(
 ) -> Path:
     col_dir = output_dir / safe_filename(collection_name, fallback="未归类")
     col_dir.mkdir(parents=True, exist_ok=True)
-    order = item.get("episode_order") or item.get("source_index")
-    prefix = f"{int(order):02d}-" if isinstance(order, int) and order > 0 else ""
+    order = item.get("episode_order")
+    if order is None:
+        order = item.get("source_index")
+    prefix = f"{int(order):02d}-" if isinstance(order, int) and order >= 0 else ""
     filename = safe_filename(f"{prefix}{item.get('title') or ir.title}", fallback=str(item.get("external_id") or "item"), limit=110) + ".md"
     target = col_dir / filename
     content = render_markdown(

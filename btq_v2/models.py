@@ -18,6 +18,7 @@ ItemState = Literal[
 RetentionPolicy = Literal["keep_all", "prune_after_transcript", "prune_after_30d"]
 RenderFormat = Literal["md_clean", "md_timestamped", "txt_clean", "srt"]
 SpeakerMode = Literal["single", "dual", "auto"]
+SortMode = Literal["date_asc", "date_desc", "smart", "source"]
 
 
 class CaptureRequest(BaseModel):
@@ -43,7 +44,7 @@ class CollectionUpdateRequest(BaseModel):
     description: str | None = None
     source_url: str | None = None
     source_type: str | None = None
-    sort_mode: str | None = None
+    sort_mode: SortMode | None = None
     glossary_hints: str | None = None
     speaker_mode: SpeakerMode | None = None
 

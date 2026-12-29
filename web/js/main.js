@@ -746,6 +746,19 @@ document.querySelector("#btn-batch-prune").addEventListener("click", async () =>
   }
 });
 
+document.querySelector("#stream-sort").addEventListener("change", async (e) => {
+  if (!state.activeCollectionId) return;
+  const sort_mode = e.target.value;
+  try {
+    await apiPatch(`/api/collections/${state.activeCollectionId}`, { sort_mode });
+    const col = state.collections.find((c) => c.id === state.activeCollectionId);
+    if (col) col.sort_mode = sort_mode;
+    await loadCollection(state.activeCollectionId, { autoSelectFirst: false });
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
 document.querySelector("#btn-sync-col").addEventListener("click", async () => {
   if (!state.activeCollectionId) return;
   showToast("正在检查来源更新…");

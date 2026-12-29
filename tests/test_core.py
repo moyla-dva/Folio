@@ -54,6 +54,10 @@ def test_episode_order_extraction() -> None:
     assert extract_episode_order("二十七课（终章）一句话总结") == 27
     assert extract_episode_order("第四集 技术分析之市场高低点判断") == 4
     assert extract_episode_order("她比星巴克早了70多年【千刀千法（7）】") == 7
+    assert extract_episode_order("你具备这些反直觉的常识吗？【千刀千法（0）】") == 0
+    assert extract_episode_order("医药、器械和医疗服务全景【健消系列6】") == 6
+    assert extract_episode_order("我真的在讲餐饮礼仪（2）：参加前任婚礼【奇衡涨知识（263）】") == 263
+    assert extract_episode_order("未来产业（2）：数据、氢能和AI【奇衡涨知识（268）】") == 268
     assert extract_episode_order("Python 课程 P03 - yt-dlp") == 3
     assert extract_episode_order("05 复盘记录") == 5
 
