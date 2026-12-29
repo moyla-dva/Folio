@@ -332,8 +332,12 @@ class TingwuEngine(TranscriptionEngine):
     @staticmethod
     def _extract_cloud_age_seconds(row: dict[str, Any], fallback_age_seconds: float | None = None) -> float | None:
         """Estimate cloud task age from Tingwu status row timestamps (ms or s), falling back to caller hint."""
-        now = time.time()
-        for key in ("createTime", "gmtCreate", "startTime"):
+        server_now = row.get("serverCurrentTime")
+        if isinstance(server_now, (int, float)) and server_now > 0:
+            now = float(server_now) / 1000.0 if server_now > 1e11 else float(server_now)
+        else:
+            now = time.time()
+        for key in ("transStartTime", "showTime", "createTime", "gmtCreate", "startTime"):
             raw = row.get(key)
             if isinstance(raw, (int, float)) and raw > 0:
                 ts = float(raw) / 1000.0 if raw > 1e11 else float(raw)
@@ -404,7 +408,7 @@ class TingwuEngine(TranscriptionEngine):
                     emit(f"检测到云端听悟任务已完成（transId={trans_id}），跳过上传直接导出…")
                     if on_progress:
                         on_progress(80)
-                elif row is not None and code in {1, 2, 3, 11}:
+                elif row is not None and code in {1, 3, 11} and not str(row.get("statusMsg") or "").strip():
                     cloud_age = self._extract_cloud_age_seconds(row, resume_trans_age_seconds)
                     zombie_limit = max(20 * 60.0, poll_timeout)
                     if cloud_age is not None and cloud_age > zombie_limit:
@@ -419,7 +423,9 @@ class TingwuEngine(TranscriptionEngine):
                         if on_progress:
                             on_progress(40)
                 else:
-                    emit(f"旧听悟任务（{resume_trans_id}）已失效（状态码 {code}），将重新上传音频…")
+                    status_msg = str(row.get("statusMsg") or "").strip() if row is not None else ""
+                    suffix = f"：{status_msg}" if status_msg else ""
+                    emit(f"旧听悟任务（{resume_trans_id}）已失效（状态码 {code}{suffix}），将重新上传音频…")
                     if on_trans_id:
                         on_trans_id("")
             except Exception as exc:
@@ -603,10 +609,12 @@ class TingwuEngine(TranscriptionEngine):
                         raise RuntimeError("听悟云端任务未完成同步或已异常中断（状态码 4）")
                 else:
                     consecutive_status4 = 0
-                if code in {5, 6, 7, 8, 9, 10}:
+                status_msg = str(row.get("statusMsg") or "").strip()
+                if code in {2, 5, 6, 7, 8, 9, 10} or (code != 0 and status_msg):
                     if on_trans_id:
                         on_trans_id("")
-                    raise RuntimeError(f"听悟转写失败（状态码 {code}）")
+                    detail = f"状态码 {code}（{status_msg}）" if status_msg else f"状态码 {code}"
+                    raise RuntimeError(f"听悟转写失败（{detail}）")
             pct = min(82, pct + 2)
             if on_progress:
                 on_progress(pct)
