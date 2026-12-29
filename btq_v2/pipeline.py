@@ -261,6 +261,12 @@ class PipelineManager:
             if item["state"] in {"queued", "fetching_audio", "transcribing", "rendering"}:
                 continue
 
+            prev_err = str(item.get("error_message") or "")
+            stale_cloud_err = any(k in prev_err for k in ("超时", "状态码 4", "转写失败"))
+            item_updates: dict[str, Any] = {"state": "queued", "progress": 0, "error_message": ""}
+            if force or stale_cloud_err:
+                item_updates["tingwu_trans_id"] = ""
+
             job_id = uuid.uuid4().hex[:12]
             job = self.db.create_job(
                 job_id,
@@ -270,7 +276,7 @@ class PipelineManager:
                 item_id=item_id,
                 meta={"engine": engine, "force": force},
             )
-            self._update_item(item_id, state="queued", progress=0, error_message="")
+            self._update_item(item_id, **item_updates)
             self._log(job_id, f"任务入队（引擎：{engine}）")
             task = asyncio.create_task(self._run_item_pipeline(job_id, item_id, engine=engine, force=force))
             self._tasks[job_id] = task
@@ -483,6 +489,7 @@ class PipelineManager:
                     uploader=item.get("uploader") or "",
                     published_at=item.get("published_at") or "",
                     speaker_mode=speaker_mode,
+                    duration_seconds=item.get("duration_seconds"),
                     resume_trans_id=resume_tid,
                     on_trans_id=lambda tid: self._update_item(item_id, tingwu_trans_id=tid),
                     on_log=lambda m: self._log(job_id, m),

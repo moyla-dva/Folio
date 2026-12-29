@@ -320,6 +320,27 @@ class TingwuEngine(TranscriptionEngine):
         self.credentials.clear_tingwu_auth()
         return self.auth_status()
 
+    @staticmethod
+    def compute_poll_timeout(duration_seconds: float | None, file_size_bytes: int = 0) -> float:
+        """Compute a dynamic Tingwu polling timeout scaled by audio length (min 10 min, max 45 min)."""
+        est_dur = float(duration_seconds or 0.0)
+        if est_dur <= 0 and file_size_bytes > 0:
+            est_dur = (file_size_bytes / (1024 * 1024)) * 60.0
+        timeout_sec = est_dur * 0.5 + 8 * 60.0
+        return max(10 * 60.0, min(45 * 60.0, timeout_sec))
+
+    @staticmethod
+    def _extract_cloud_age_seconds(row: dict[str, Any], fallback_age_seconds: float | None = None) -> float | None:
+        """Estimate cloud task age from Tingwu status row timestamps (ms or s), falling back to caller hint."""
+        now = time.time()
+        for key in ("createTime", "gmtCreate", "startTime"):
+            raw = row.get(key)
+            if isinstance(raw, (int, float)) and raw > 0:
+                ts = float(raw) / 1000.0 if raw > 1e11 else float(raw)
+                if 1_500_000_000 < ts <= now + 300:
+                    return max(0.0, now - ts)
+        return fallback_age_seconds
+
     # ---------- Full Pure-Python Transcription ----------
     async def transcribe(
         self,
@@ -330,7 +351,9 @@ class TingwuEngine(TranscriptionEngine):
         uploader: str = "",
         published_at: str = "",
         speaker_mode: str = "single",
+        duration_seconds: float | None = None,
         resume_trans_id: str | None = None,
+        resume_trans_age_seconds: float | None = None,
         on_trans_id: Callable[[str], None] | None = None,
         on_log: Callable[[str], None] | None = None,
         on_progress: Callable[[int], None] | None = None,
@@ -352,6 +375,8 @@ class TingwuEngine(TranscriptionEngine):
         user_id = int(verified["user_id"])
         check_cancel()
 
+        file_size = audio_path.stat().st_size if audio_path.is_file() else 0
+        poll_timeout = self.compute_poll_timeout(duration_seconds, file_size)
         trans_id: str | None = None
         sync_payload: dict[str, Any] | None = None
 
@@ -374,13 +399,29 @@ class TingwuEngine(TranscriptionEngine):
                 rows = chk.get("data") or []
                 row = rows[0] if isinstance(rows, list) and rows else None
                 code = int(row.get("status", -1)) if row is not None else -1
-                if row is not None and code in {0, 1, 2, 3, 11}:
+                if row is not None and code == 0:
                     trans_id = resume_trans_id
-                    emit(f"检测到云端已有听悟任务（transId={trans_id}），跳过上传直接续接进度…")
+                    emit(f"检测到云端听悟任务已完成（transId={trans_id}），跳过上传直接导出…")
                     if on_progress:
-                        on_progress(40)
+                        on_progress(80)
+                elif row is not None and code in {1, 2, 3, 11}:
+                    cloud_age = self._extract_cloud_age_seconds(row, resume_trans_age_seconds)
+                    zombie_limit = max(20 * 60.0, poll_timeout)
+                    if cloud_age is not None and cloud_age > zombie_limit:
+                        emit(
+                            f"旧听悟任务（{resume_trans_id}）已挂起超过 {int(cloud_age // 60)} 分钟仍未完成（疑似云端僵尸任务），放弃续接并重新上传…"
+                        )
+                        if on_trans_id:
+                            on_trans_id("")
+                    else:
+                        trans_id = resume_trans_id
+                        emit(f"检测到云端已有听悟任务（transId={trans_id}），跳过上传直接续接进度…")
+                        if on_progress:
+                            on_progress(40)
                 else:
                     emit(f"旧听悟任务（{resume_trans_id}）已失效（状态码 {code}），将重新上传音频…")
+                    if on_trans_id:
+                        on_trans_id("")
             except Exception as exc:
                 emit(f"检查旧任务状态波动（{exc or type(exc).__name__}），将重新上传音频…")
 
@@ -509,7 +550,7 @@ class TingwuEngine(TranscriptionEngine):
         consecutive_poll_errors = 0
         consecutive_status4 = 0
         resync_attempts = 0
-        while time.time() - started < 45 * 60:
+        while time.time() - started < poll_timeout:
             check_cancel()
             try:
                 status_resp = await self._request_json(
@@ -557,17 +598,23 @@ class TingwuEngine(TranscriptionEngine):
                         except Exception as resync_exc:
                             emit(f"补发同步信号波动（{resync_exc or type(resync_exc).__name__}），继续轮询…")
                     elif consecutive_status4 >= 3:
+                        if on_trans_id:
+                            on_trans_id("")
                         raise RuntimeError("听悟云端任务未完成同步或已异常中断（状态码 4）")
                 else:
                     consecutive_status4 = 0
                 if code in {5, 6, 7, 8, 9, 10}:
+                    if on_trans_id:
+                        on_trans_id("")
                     raise RuntimeError(f"听悟转写失败（状态码 {code}）")
             pct = min(82, pct + 2)
             if on_progress:
                 on_progress(pct)
             await asyncio.sleep(5.0)
         else:
-            raise RuntimeError("听悟转写超时（超过 45 分钟）")
+            if on_trans_id:
+                on_trans_id("")
+            raise RuntimeError(f"听悟转写超时（超过 {int(poll_timeout // 60)} 分钟），已自动清理失效断点")
 
         emit("转写完成，申请导出原文...")
         if on_progress:

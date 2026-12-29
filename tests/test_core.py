@@ -469,3 +469,129 @@ def test_tingwu_connect_retry_and_trans_id_resume(tmp_path: Path, monkeypatch: p
     assert ir2.metadata["trans_id"] == "tid_retry_ok"
 
 
+def test_tingwu_zombie_resume_and_dynamic_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import time
+    from btq_v2.credentials import CredentialStore
+    from btq_v2.engines.tingwu import TingwuEngine
+
+    # 1. Dynamic timeout scales with duration and clamps to [10 min, 45 min]
+    assert TingwuEngine.compute_poll_timeout(120, 0) == 10 * 60.0
+    assert TingwuEngine.compute_poll_timeout(900, 0) == 900 * 0.5 + 8 * 60.0  # 15.5 min
+    assert TingwuEngine.compute_poll_timeout(3600, 0) == 3600 * 0.5 + 8 * 60.0  # 38 min
+    assert TingwuEngine.compute_poll_timeout(10800, 0) == 45 * 60.0  # capped at 45 min
+    assert TingwuEngine.compute_poll_timeout(None, 20 * 1024 * 1024) == 20 * 60.0 * 0.5 + 8 * 60.0  # 18 min fallback
+
+    creds = CredentialStore(tmp_path / "runtime")
+    creds._has_security_cli = False
+    auth = {
+        "userId": 12345,
+        "userAgent": "pytest",
+        "cookies": [{"name": "sid", "value": "ok", "domain": ".aliyun.com", "path": "/", "expires": -1}],
+    }
+    creds.save_tingwu_auth(auth)
+    eng = TingwuEngine(creds, chrome_profile_dir=tmp_path / "chrome", tmp_dir=tmp_path / "tmp")
+
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(_: float) -> None:
+        await orig_sleep(0)
+
+    monkeypatch.setattr("btq_v2.engines.tingwu.asyncio.sleep", fast_sleep)
+
+    docx_sample = tmp_path / "zombie.docx"
+    create_sample_tingwu_docx(docx_sample)
+    docx_bytes = docx_sample.read_bytes()
+    audio_file = tmp_path / "short.m4a"
+    audio_file.write_bytes(b"fake-audio")
+
+    # 2. Zombie transId (status=1, created 40 min ago) is abandoned, cleared, and re-uploaded cleanly
+    cleared_ids: list[str] = []
+    fresh_uploaded = {"called": False}
+
+    async def fake_request_zombie(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "getTransStatus":
+            tids = (json_body or {}).get("transIds") or []
+            if tids == ["tid_zombie_old"]:
+                return {"success": True, "data": [{"transId": "tid_zombie_old", "status": 1, "createTime": int((time.time() - 40 * 60) * 1000)}]}
+            return {"success": True, "data": [{"transId": "tid_fresh_new", "status": 0}]}
+        if action == "generatePutLink":
+            fresh_uploaded["called"] = True
+            return {"success": True, "data": {"putLink": "https://oss.example/put", "getLink": "https://oss.example/get", "transId": "tid_fresh_new"}}
+        if action == "syncPutLink":
+            return {"success": True}
+        if action == "exportTrans":
+            return {"success": True, "data": {"exportTaskId": "exp_z"}}
+        if action == "getExportStatus":
+            return {"success": True, "data": {"exportUrls": [{"transIdStr": "tid_fresh_new", "success": True, "url": "https://oss.example/out.docx"}]}}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def put(self, url, content=None, headers=None):
+            if content is not None:
+                async for _ in content:
+                    pass
+            class R:
+                status_code = 200
+            return R()
+        async def get(self, url):
+            class R:
+                status_code = 200
+                content = docx_bytes
+            return R()
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_zombie)
+    monkeypatch.setattr("btq_v2.engines.tingwu.httpx.AsyncClient", FakeHttpClient)
+
+    ir = asyncio.run(
+        eng.transcribe(
+            audio_file,
+            title="僵尸续接测试",
+            duration_seconds=300,
+            resume_trans_id="tid_zombie_old",
+            on_trans_id=lambda tid: cleared_ids.append(tid),
+        )
+    )
+    assert fresh_uploaded["called"] is True
+    assert cleared_ids[0] == ""
+    assert cleared_ids[-1] == "tid_fresh_new"
+    assert ir.metadata["trans_id"] == "tid_fresh_new"
+
+    # 3. Cloud terminal failure (status=6) auto-clears transId so next retry won't re-attach
+    fail_cleared: list[str] = []
+
+    async def fake_request_terminal_fail(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "generatePutLink":
+            return {"success": True, "data": {"putLink": "https://oss.example/put", "getLink": "https://oss.example/get", "transId": "tid_bad_6"}}
+        if action == "syncPutLink":
+            return {"success": True}
+        if action == "getTransStatus":
+            return {"success": True, "data": [{"transId": "tid_bad_6", "status": 6}]}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_terminal_fail)
+    with pytest.raises(RuntimeError, match="状态码 6"):
+        asyncio.run(
+            eng.transcribe(
+                audio_file,
+                title="云端失败清断点测试",
+                duration_seconds=300,
+                on_trans_id=lambda tid: fail_cleared.append(tid),
+            )
+        )
+    assert fail_cleared == ["tid_bad_6", ""]
+
+
+
