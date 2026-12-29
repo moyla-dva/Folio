@@ -293,6 +293,29 @@ class TingwuEngine(TranscriptionEngine):
         self.credentials.save_tingwu_auth(auth)
         return {**self.auth_status(), "valid": True}
 
+    async def _find_cloud_task_by_task_id(self, auth: dict[str, Any], task_id: str) -> dict[str, Any] | None:
+        resp = await self._request_json(
+            auth,
+            "/api/trans/request?getTransList&c=web",
+            method="POST",
+            json_body={
+                "action": "getTransList",
+                "version": "1.0",
+                "userId": "",
+                "filter": {"status": [0, 1, 2, 3, 4, 11], "fileTypes": [], "beginTime": "", "mediaType": ""},
+                "pageNo": 1,
+                "pageSize": 10,
+                "dirId": 0,
+                "preview": 1,
+            },
+            timeout=15.0,
+            retries=2,
+        )
+        for row in resp.get("data") or []:
+            if isinstance(row, dict) and str(row.get("taskId") or "") == task_id:
+                return row
+        return None
+
     def clear_auth(self) -> dict[str, Any]:
         self.credentials.clear_tingwu_auth()
         return self.auth_status()
@@ -372,35 +395,59 @@ class TingwuEngine(TranscriptionEngine):
             role_split_num = role_split_map.get(speaker_mode, 1)
 
             emit(f"申请听悟上传地址：{show_name} ({file_size / 1024 / 1024:.1f} MB)")
-            gen = await self._request_json(
-                auth,
-                "/api/trans/request?generatePutLink&c=web",
-                method="POST",
-                json_body={
-                    "action": "generatePutLink",
-                    "version": "1.0",
-                    "taskId": task_id,
-                    "useSts": 0,
-                    "fileSize": file_size,
-                    "dirId": 0,
-                    "fileContentType": mime_type,
-                    "tag": {
-                        "showName": show_name,
-                        "fileFormat": ext.lstrip("."),
-                        "fileType": "local",
-                        "lang": "cn",
-                        # 1 = 单人演讲（默认防误拆），2 = 双人对话，0 = 多人讨论自动区分
-                        "roleSplitNum": role_split_num,
-                        "translateSwitch": 0,
-                        "transTargetValue": 0,
-                        "originalTag": json.dumps({"isVideo": 0}),
-                        "client": "web",
-                    },
-                },
-                # Safely retry connection/gateway errors (request never reached upstream), but never blind-retry ReadTimeout
-                retries=3,
-                retry_read_errors=False,
-            )
+            gen: dict[str, Any] | None = None
+            for gen_attempt in range(1, 3):
+                try:
+                    gen = await self._request_json(
+                        auth,
+                        "/api/trans/request?generatePutLink&c=web",
+                        method="POST",
+                        json_body={
+                            "action": "generatePutLink",
+                            "version": "1.0",
+                            "taskId": task_id,
+                            "useSts": 0,
+                            "fileSize": file_size,
+                            "dirId": 0,
+                            "fileContentType": mime_type,
+                            "tag": {
+                                "showName": show_name,
+                                "fileFormat": ext.lstrip("."),
+                                "fileType": "local",
+                                "lang": "cn",
+                                # 1 = 单人演讲（默认防误拆），2 = 双人对话，0 = 多人讨论自动区分
+                                "roleSplitNum": role_split_num,
+                                "translateSwitch": 0,
+                                "transTargetValue": 0,
+                                "originalTag": json.dumps({"isVideo": 0}),
+                                "client": "web",
+                            },
+                        },
+                        timeout=18.0,
+                        # Safely retry connection/gateway errors (request never reached upstream), but handle ReadTimeout via read-before-retry
+                        retries=3,
+                        retry_read_errors=False,
+                    )
+                    break
+                except RuntimeError as exc:
+                    msg = str(exc)
+                    is_uncertain_timeout = ("ReadTimeout" in msg) or ("RemoteProtocolError" in msg)
+                    if not is_uncertain_timeout or gen_attempt >= 2:
+                        raise
+                    emit("申请上传地址读取超时（18s），反查听悟云端确认是否已建单…")
+                    await asyncio.sleep(2.0)
+                    try:
+                        existing_cloud = await self._find_cloud_task_by_task_id(auth, task_id)
+                    except Exception as chk_exc:
+                        emit(f"云端反查失败（{chk_exc or type(chk_exc).__name__}），为防重复建单停止重试")
+                        raise exc from chk_exc
+                    if existing_cloud is not None:
+                        emit(f"云端已存在该任务（transId={existing_cloud.get('transId')}），避免重复建单")
+                        raise
+                    emit("云端未发现重复记录，安全重试申请上传地址…")
+                    task_id = f"btq-v2-{int(time.time()*1000)}-{uuid.uuid4().hex[:8]}"
+
+            assert gen is not None
             data = gen.get("data") or {}
             put_link = data.get("putLink")
             trans_id = data.get("transId")

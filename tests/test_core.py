@@ -411,4 +411,57 @@ def test_tingwu_connect_retry_and_trans_id_resume(tmp_path: Path, monkeypatch: p
     assert ir.metadata["trans_id"] == "tid_saved_999"
     assert len(ir.segments) == 2
 
+    # 3. ReadTimeout on generatePutLink checks cloud via getTransList and safely retries if not found
+    gen_calls = {"n": 0, "checked_list": False}
+
+    async def fake_request_read_before_retry(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "generatePutLink":
+            gen_calls["n"] += 1
+            if gen_calls["n"] == 1:
+                raise RuntimeError("网络请求失败（ReadTimeout）：直连听悟超时")
+            return {"success": True, "data": {"putLink": "https://oss.example/put", "getLink": "https://oss.example/get", "transId": "tid_retry_ok"}}
+        if action == "getTransList":
+            gen_calls["checked_list"] = True
+            return {"success": True, "data": []}
+        if action == "syncPutLink":
+            return {"success": True}
+        if action == "getTransStatus":
+            return {"success": True, "data": [{"transId": "tid_retry_ok", "status": 0}]}
+        if action == "exportTrans":
+            return {"success": True, "data": {"exportTaskId": "exp_2"}}
+        if action == "getExportStatus":
+            return {"success": True, "data": {"exportUrls": [{"transIdStr": "tid_retry_ok", "success": True, "url": "https://oss.example/out.docx"}]}}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    class FakeUploadAndDownloadClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def put(self, url, content=None, headers=None):
+            if content is not None:
+                async for _ in content:
+                    pass
+            class R:
+                status_code = 200
+            return R()
+        async def get(self, url):
+            class R:
+                status_code = 200
+                content = docx_bytes
+            return R()
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_read_before_retry)
+    monkeypatch.setattr("btq_v2.engines.tingwu.httpx.AsyncClient", FakeUploadAndDownloadClient)
+
+    ir2 = asyncio.run(eng.transcribe(audio_file, title="反查重试测试"))
+    assert gen_calls["checked_list"] is True
+    assert gen_calls["n"] == 2
+    assert ir2.metadata["trans_id"] == "tid_retry_ok"
+
 
