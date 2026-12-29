@@ -671,9 +671,48 @@ def test_tingwu_zombie_resume_and_dynamic_timeout(tmp_path: Path, monkeypatch: p
         raise AssertionError(f"Unexpected action: {action}")
 
     monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_zero_stall)
-    with pytest.raises(RuntimeError, match="停留在 0%"):
-        asyncio.run(eng.transcribe(audio_file, title="零进度假死测试", on_trans_id=lambda tid: stall_cleared.append(tid)))
+    with pytest.raises(RuntimeError, match="停留在 0 字"):
+        asyncio.run(eng.transcribe(audio_file, title="零字假死测试", on_trans_id=lambda tid: stall_cleared.append(tid)))
     assert stall_cleared == ["tid_zero", ""]
+
+    # 5b. status=1 with wordCount > 0 (ASR finished, Tingwu AI-summary stuck) exports immediately!
+    summary_stuck_polls = {"n": 0}
+
+    async def fake_request_wordcount_ready(self, _auth, path, *, method="GET", json_body=None, **kwargs):
+        action = (json_body or {}).get("action") or path
+        if "isLogin" in path:
+            return {"success": True, "data": {"userId": 12345}}
+        if action == "generatePutLink":
+            return {"success": True, "data": {"putLink": "https://oss.example/put", "getLink": "https://oss.example/get", "transId": "tid_wc_ready"}}
+        if action == "syncPutLink":
+            return {"success": True}
+        if action == "getTransStatus":
+            summary_stuck_polls["n"] += 1
+            now_ms = int(time.time() * 1000)
+            return {
+                "success": True,
+                "data": [
+                    {
+                        "transId": "tid_wc_ready",
+                        "status": 1,
+                        "progress": 0,
+                        "wordCount": 3803,
+                        "transStartTime": now_ms - 60 * 1000,
+                        "serverCurrentTime": now_ms,
+                    }
+                ],
+            }
+        if action == "exportTrans":
+            return {"success": True, "data": {"exportTaskId": "exp_wc"}}
+        if action == "getExportStatus":
+            return {"success": True, "data": {"exportUrls": [{"transIdStr": "tid_wc_ready", "success": True, "url": "https://oss.example/out.docx"}]}}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    monkeypatch.setattr(TingwuEngine, "_request_json", fake_request_wordcount_ready)
+    ir_wc = asyncio.run(eng.transcribe(audio_file, title="原文就绪直导测试"))
+    assert summary_stuck_polls["n"] == 3
+    assert ir_wc.metadata["trans_id"] == "tid_wc_ready"
+    assert len(ir_wc.segments) == 2
 
     # 6. Export status consecutive errors cap (5 tries) fails fast while PRESERVING transId
     exp_saved: list[str] = []

@@ -21,7 +21,7 @@ from btq_v2.renderer import parse_tingwu_docx_to_ir
 
 TINGWU_ORIGIN = "https://tingwu.aliyun.com"
 CHROME_PATH = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-ZERO_PROGRESS_STALL_SECONDS = 4 * 60.0
+ZERO_WORD_STALL_SECONDS = 5 * 60.0
 ACTIVE_TRANS_CODES = {1, 3, 11}
 MIME_TYPES = {
     ".m4a": "audio/mp4",
@@ -347,6 +347,26 @@ class TingwuEngine(TranscriptionEngine):
                     return max(0.0, now - ts)
         return fallback_age_seconds
 
+    @staticmethod
+    def _is_zero_word_stalled(row: dict[str, Any], local_elapsed: float, cloud_age: float | None) -> bool:
+        """Detect true cloud stall where Tingwu sits at status=1 with zero transcribed words past forecast + 4 min."""
+        word_count = row.get("wordCount")
+        if isinstance(word_count, (int, float)) and word_count > 0:
+            return False
+        server_now_raw = row.get("serverCurrentTime")
+        now = (
+            (float(server_now_raw) / 1000.0 if server_now_raw > 1e11 else float(server_now_raw))
+            if isinstance(server_now_raw, (int, float)) and server_now_raw > 0
+            else time.time()
+        )
+        forecast_raw = row.get("forecastTransDoneTime")
+        if isinstance(forecast_raw, (int, float)) and forecast_raw > 0:
+            forecast_ts = float(forecast_raw) / 1000.0 if forecast_raw > 1e11 else float(forecast_raw)
+            if forecast_ts > 1_500_000_000 and now >= forecast_ts + 4 * 60.0:
+                return True
+        age = cloud_age if cloud_age is not None else local_elapsed
+        return age >= ZERO_WORD_STALL_SECONDS
+
     # ---------- Full Pure-Python Transcription ----------
     async def transcribe(
         self,
@@ -386,6 +406,8 @@ class TingwuEngine(TranscriptionEngine):
         trans_id: str | None = None
         sync_payload: dict[str, Any] | None = None
 
+        resume_already_exportable = False
+
         # Checkpoint resume: reuse an already-synced cloud transId to avoid re-uploading & double-billing quota
         if resume_trans_id:
             try:
@@ -405,25 +427,27 @@ class TingwuEngine(TranscriptionEngine):
                 rows = chk.get("data") or []
                 row = rows[0] if isinstance(rows, list) and rows else None
                 code = int(row.get("status", -1)) if row is not None else -1
+                word_count = int(row.get("wordCount") or 0) if row is not None else 0
                 if row is not None and code == 0:
                     trans_id = resume_trans_id
+                    resume_already_exportable = True
                     emit(f"检测到云端听悟任务已完成（transId={trans_id}），跳过上传直接导出…")
                     if on_progress:
                         on_progress(80)
                 elif row is not None and code in ACTIVE_TRANS_CODES and not str(row.get("statusMsg") or "").strip():
                     cloud_age = self._extract_cloud_age_seconds(row, resume_trans_age_seconds)
                     zombie_limit = max(20 * 60.0, poll_timeout)
-                    is_zero_progress_stall = (
-                        code == 1
-                        and "progress" in row
-                        and isinstance(row.get("progress"), (int, float))
-                        and float(row["progress"]) <= 0
-                        and cloud_age is not None
-                        and cloud_age >= ZERO_PROGRESS_STALL_SECONDS
-                    )
-                    if is_zero_progress_stall or (cloud_age is not None and cloud_age > zombie_limit):
+                    if word_count > 0 and (cloud_age is None or cloud_age >= 30.0):
+                        trans_id = resume_trans_id
+                        resume_already_exportable = True
+                        emit(f"检测到云端原文已转写完成（{word_count} 字，跳过等待后处理），直接导出原文…")
+                        if on_progress:
+                            on_progress(82)
+                    elif (code == 1 and self._is_zero_word_stalled(row, 0.0, cloud_age)) or (
+                        cloud_age is not None and cloud_age > zombie_limit
+                    ):
                         emit(
-                            f"旧听悟任务（{resume_trans_id}）已挂起超过 {int(cloud_age // 60)} 分钟仍未完成（疑似云端僵尸任务），放弃续接并重新上传…"
+                            f"旧听悟任务（{resume_trans_id}）已挂起超过 {int((cloud_age or 0) // 60)} 分钟仍无转写结果（疑似云端僵尸任务），放弃续接并重新上传…"
                         )
                         if on_trans_id:
                             on_trans_id("")
@@ -567,8 +591,9 @@ class TingwuEngine(TranscriptionEngine):
         consecutive_missing_row = 0
         consecutive_status4 = 0
         resync_attempts = 0
-        zero_progress_since: float | None = None
-        while time.time() - started < poll_timeout:
+        stable_word_count = 0
+        stable_word_polls = 0
+        while not resume_already_exportable and time.time() - started < poll_timeout:
             check_cancel()
             try:
                 status_resp = await self._request_json(
@@ -629,21 +654,24 @@ class TingwuEngine(TranscriptionEngine):
                         raise RuntimeError("听悟云端任务未完成同步或已异常中断（状态码 4）")
                 elif code in ACTIVE_TRANS_CODES and not status_msg:
                     consecutive_status4 = 0
-                    raw_prog = row.get("progress")
-                    if code == 1 and "progress" in row and isinstance(raw_prog, (int, float)):
-                        if float(raw_prog) <= 0:
-                            if zero_progress_since is None:
-                                zero_progress_since = time.time()
-                            cloud_age = self._extract_cloud_age_seconds(row, time.time() - zero_progress_since)
-                            if (time.time() - zero_progress_since >= ZERO_PROGRESS_STALL_SECONDS) or (
-                                cloud_age is not None and cloud_age >= ZERO_PROGRESS_STALL_SECONDS
-                            ):
-                                if on_trans_id:
-                                    on_trans_id("")
-                                raise RuntimeError("听悟云端任务长时间停留在 0%（疑似假死），已自动清理失效断点")
+                    word_count = int(row.get("wordCount") or 0)
+                    if word_count > 0:
+                        if word_count == stable_word_count:
+                            stable_word_polls += 1
                         else:
-                            zero_progress_since = None
-                            pct = max(pct, min(82, 40 + int(float(raw_prog) * 0.42)))
+                            stable_word_count = word_count
+                            stable_word_polls = 1
+                        # Once ASR finishes (wordCount > 0 and unchanged for 3 polls / ~15s), export raw transcript directly
+                        # without waiting for Tingwu's optional AI-summary post-processing (which occasionally hangs in status=1).
+                        if stable_word_polls >= 3:
+                            emit(f"云端原文转写已就绪（{word_count} 字），跳过云端摘要等待直接导出原文…")
+                            break
+                    elif code == 1 and "progress" in row:
+                        cloud_age = self._extract_cloud_age_seconds(row, time.time() - started)
+                        if self._is_zero_word_stalled(row, time.time() - started, cloud_age):
+                            if on_trans_id:
+                                on_trans_id("")
+                            raise RuntimeError("听悟云端任务长时间停留在 0 字（疑似假死），已自动清理失效断点")
                 else:
                     if on_trans_id:
                         on_trans_id("")
@@ -654,9 +682,10 @@ class TingwuEngine(TranscriptionEngine):
                 on_progress(pct)
             await asyncio.sleep(5.0)
         else:
-            if on_trans_id:
-                on_trans_id("")
-            raise RuntimeError(f"听悟转写超时（超过 {int(poll_timeout // 60)} 分钟），已自动清理失效断点")
+            if not resume_already_exportable:
+                if on_trans_id:
+                    on_trans_id("")
+                raise RuntimeError(f"听悟转写超时（超过 {int(poll_timeout // 60)} 分钟），已自动清理失效断点")
 
         emit("转写完成，申请导出原文...")
         if on_progress:
