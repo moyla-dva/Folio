@@ -675,7 +675,7 @@ class Database:
                 job["last_log"] = dict(last_log) if last_log else None
                 job["resolved"] = bool(
                     job.get("status") in {"failed", "cancelled", "interrupted"}
-                    and job.get("item_state") == "done"
+                    and job.get("item_state") in {"done", "queued", "fetching_audio", "transcribing", "rendering"}
                 )
                 jobs.append(job)
         return jobs
