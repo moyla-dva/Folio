@@ -946,10 +946,6 @@ document.querySelector("#btn-copy-article").addEventListener("click", async () =
   }
 });
 
-document.querySelector("#btn-open-md").addEventListener("click", () => {
-  if (state.activeItemId) apiPost("/api/system/open", { target: "item_md", item_id: state.activeItemId });
-});
-
 document.querySelector("#btn-toggle-version").addEventListener("click", () => {
   if (!state.activeItemId) return;
   state.transcriptVersion = state.activeTranscript?.active_version === "raw" ? "polished" : "raw";
@@ -957,7 +953,7 @@ document.querySelector("#btn-toggle-version").addEventListener("click", () => {
   selectEpisode(state.activeItemId, { preserveScroll: true, highlight: state.highlightQuery });
 });
 
-document.querySelector("#btn-ai-polish").addEventListener("click", async () => {
+async function runAiPolishActiveItem() {
   if (!state.activeItemId) return;
   if (!state.status?.auth?.llm?.configured) {
     showToast("请先在设置中填写 AI 精校模型与 API Key");
@@ -972,6 +968,37 @@ document.querySelector("#btn-ai-polish").addEventListener("click", async () => {
   } catch (err) {
     showToast(err.message);
   }
+}
+
+document.querySelector("#btn-ai-polish").addEventListener("click", runAiPolishActiveItem);
+
+document.querySelector("#btn-canvas-more").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const item = state.items.find((i) => i.id === state.activeItemId);
+  if (!item) return;
+  if (!ctxMenu.hidden) {
+    hideContextMenu();
+    return;
+  }
+  const hasPolished = Boolean(state.activeTranscript?.has_polished);
+  const rect = e.currentTarget.getBoundingClientRect();
+  showContextMenu(rect.right - 160, rect.bottom + 6, [
+    {
+      label: "打开输出 Markdown",
+      disabled: !item.output_md_path,
+      action: () => apiPost("/api/system/open", { target: "item_md", item_id: item.id }),
+    },
+    {
+      label: "打开原视频网页 ↗",
+      disabled: !item.source_url,
+      action: () => window.open(item.source_url, "_blank", "noopener"),
+    },
+    { sep: true },
+    {
+      label: hasPolished ? "重新执行 AI 精校" : "执行 AI 无损精校",
+      action: runAiPolishActiveItem,
+    },
+  ]);
 });
 
 async function saveInlineSegment(segIdx) {

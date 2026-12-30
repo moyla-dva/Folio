@@ -224,14 +224,7 @@ export function renderCanvas() {
     return;
   }
 
-  crumb.textContent = `${item.collection_name || ""} / ${item.external_id || ""}`;
-  const srcLink = document.querySelector("#link-source-url");
-  if (item.source_url) {
-    srcLink.href = item.source_url;
-    srcLink.hidden = false;
-  } else {
-    srcLink.hidden = true;
-  }
+  crumb.textContent = item.collection_name || "文稿画布";
 
   if (item.state !== "done" || !state.activeTranscript) {
     controls.hidden = true;
@@ -263,8 +256,14 @@ export function renderCanvas() {
 
   const verBtn = document.querySelector("#btn-toggle-version");
   if (verBtn) {
-    verBtn.hidden = !hasPolished || state.format === "diff";
+    verBtn.hidden = !hasPolished;
+    verBtn.disabled = state.format === "diff";
     verBtn.textContent = tr.active_version === "raw" ? "原稿 ⇄" : "精校版 ⇄";
+  }
+
+  const polishBtn = document.querySelector("#btn-ai-polish");
+  if (polishBtn) {
+    polishBtn.hidden = hasPolished;
   }
 
   document.querySelectorAll("#format-switcher .seg-btn").forEach((b) => {
